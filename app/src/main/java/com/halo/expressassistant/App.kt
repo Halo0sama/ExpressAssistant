@@ -15,6 +15,7 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.halo.skylark.sdk.HubClient.init(this, ExpressHub)
         // 15 分钟为 WorkManager 周期下限；Worker 内部按设置（默认关闭 / 用户自定分钟）决定是否执行
         val request = PeriodicWorkRequestBuilder<TrackingWorker>(15, TimeUnit.MINUTES)
             .setConstraints(

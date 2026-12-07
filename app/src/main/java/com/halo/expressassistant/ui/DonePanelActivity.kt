@@ -1,5 +1,6 @@
 package com.halo.expressassistant.ui
 
+import com.halo.expressassistant.data.arrivalText
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
@@ -17,6 +18,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputLayout
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.sectionKeyOf
 import com.halo.expressassistant.databinding.ActivityDonePanelBinding
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,16 +111,17 @@ class DonePanelActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 每次回来（详情/新批次到达后）刷新数据
+        // 每次回来（详情/新批次到达后）刷新数据与标题计数，保留当前页码
+        val set = itemsForMode(mode)
+        binding.toolbar.title = (if (mode == MODE_ABNORMAL) "异常包裹" else "已完成") + " · ${set.size} 件"
         adapter.submit(Store.items(this))
-        windowPage = 0
         applyPaging()
     }
 
     private fun itemsForMode(m: Int): List<ExpressItem> = Store.items(this).filter {
         when (m) {
-            MODE_ABNORMAL -> it.state == 4 || it.stateNum in setOf(108, 109, 110, 111) || it.partitionOverride == "abnormal"
-            else -> it.state == 3 || it.stateNum in setOf(106, 107) || it.partitionOverride == "done"
+            MODE_ABNORMAL -> sectionKeyOf(it) == "abnormal"
+            else -> sectionKeyOf(it) == "done"
         }
     }
 
@@ -307,7 +310,7 @@ class DonePanelActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(6))
             }
         )
-        val arrivalsByDate = HashMap<Pair<Int, Int>, MutableList<ExpressItem>>()
+        val arrivalsByDate = HashMap<Triple<Int, Int, Int>, MutableList<ExpressItem>>()
         for (item in set) {
             arrivalDateOf(item)?.let { d ->
                 arrivalsByDate.getOrPut(d) { mutableListOf() }.add(item)
@@ -374,7 +377,7 @@ class DonePanelActivity : AppCompatActivity() {
                     row.addView(TextView(this@DonePanelActivity), LinearLayout.LayoutParams(0, dp(46), 1f))
                 } else {
                     val d = day++
-                    val arrivals = arrivalsByDate[(month + 1) to d] ?: emptyList()
+                    val arrivals = arrivalsByDate[Triple(year, month + 1, d)] ?: emptyList()
                     val isToday = year == now.get(Calendar.YEAR) &&
                         month == now.get(Calendar.MONTH) &&
                         d == now.get(Calendar.DAY_OF_MONTH)
@@ -495,11 +498,9 @@ class DonePanelActivity : AppCompatActivity() {
     }
 
     /** 到达日期解析（与首页一致）：eta → M月D日 */
-    private fun arrivalDateOf(item: ExpressItem): Pair<Int, Int>? {
-        val eta = item.eta.ifBlank { item.aiEta }
-        if (eta.isBlank()) return null
-        val m = Regex("(\\d{1,2})月(\\d{1,2})日").find(eta) ?: return null
-        return m.groupValues[1].toInt() to m.groupValues[2].toInt()
+    private fun arrivalDateOf(item: ExpressItem): Triple<Int, Int, Int>? {
+        val date = com.halo.expressassistant.data.DeliveryEta.selected(item)?.date ?: return null
+        return Triple(date.year, date.monthValue, date.dayOfMonth)
     }
 
     private fun selectableBackground(): Int {

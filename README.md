@@ -2,6 +2,8 @@
 
 A local-first Android app that aggregates express deliveries from different platforms into one list, with AI daily reports, scheduled reminders, and per-package tracking notifications.
 
+[Download the latest APK](https://github.com/Halo0sama/ExpressAssistant/releases/latest)
+
 ## Features
 
 - Aggregate "My Express" data from Xiaomi Smart Assistant (scan QR code to log in)
@@ -68,6 +70,8 @@ This project is not affiliated with or endorsed by Xiaomi, Cainiao, Taobao, JD.c
 # 快递助手
 
 一个本地优先的 Android 快递聚合应用：把不同平台的快递统一收进一个列表，支持 AI 日报、定时提醒和快递跟踪通知。
+
+[下载最新版 APK](https://github.com/Halo0sama/ExpressAssistant/releases/latest)
 
 ## 功能
 

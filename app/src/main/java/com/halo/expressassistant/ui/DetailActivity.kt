@@ -1,5 +1,10 @@
 package com.halo.expressassistant.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import com.halo.expressassistant.data.arrivalText
+import com.halo.expressassistant.data.isAwaitingPickup
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -13,13 +18,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import coil.load
-import coil.transform.CircleCropTransformation
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.halo.expressassistant.R
 import com.halo.expressassistant.ai.AiClient
+import com.halo.expressassistant.ai.TransportPrediction
+import com.halo.expressassistant.ai.PredictionFailure
+import com.halo.expressassistant.data.TrackingSnapshot
 import com.halo.expressassistant.api.KuaiDi100
 import com.halo.expressassistant.api.EtaParser
 import com.halo.expressassistant.api.XiaomiDetail
@@ -40,9 +47,21 @@ class DetailActivity : AppCompatActivity() {
     private var sourceAccountId: String = ""
     private var headerProgressBar: com.google.android.material.progressindicator.LinearProgressIndicator? = null
     private var headerEtaText: TextView? = null
+    private var predictionStatus: TextView? = null
     private var goodsHolder: LinearLayout? = null
     private val resolveAttempted = HashSet<String>()
     private var resolving = false
+    private var goodsItem: ExpressItem? = null
+    private var goodsStatus: OrderGoodsLookup.Status? = null
+
+    override fun onResume() {
+        super.onResume()
+        goodsItem?.let {
+            resolveAttempted.remove(it.mailNo)
+            goodsStatus = null
+            refreshGoods(it)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Themes.apply(this)
@@ -103,7 +122,7 @@ class DetailActivity : AppCompatActivity() {
             }
         }
         binding.container.addView(text("加载详情中…"))
-        CoroutineScope(Dispatchers.Main).launch {
+        lifecycleScope.launch {
             try {
                 // 轨迹按数据来源路由：京东件→京东物流页；淘宝件→菜鸟轨迹；拼多多件→H5 订单详情；小米件→小米详情
                 // 多源绑定：按件归属账号取凭证（找不到回退该平台第一个启用账号）
@@ -212,60 +231,44 @@ class DetailActivity : AppCompatActivity() {
                 if (detail.data.isEmpty() && Store.kd100Fallback(this@DetailActivity) && item.source == "xiaomi") {
                     detail = KuaiDi100.fetchDetail(this@DetailActivity, item)
                 }
-                // 详情抓到真实轨迹 → 双写回卡片外显（京东/淘宝完成单列表只给「完成」占位）
-                if ((item.source == "jd" || item.source == "taobao") && detail.data.isNotEmpty()) {
-                    val last = detail.data.last()
-                    val statusOnly = setOf("完成", "已完成", "交易成功", "已签收", "已送达", "签收", "送达")
-                    if (last.context.isNotBlank() && last.context !in statusOnly) {
-                        val items = Store.items(this@DetailActivity).map {
-                            if (it.mailNo == item.mailNo) {
-                                it.copy(
-                                    latestText = last.context.take(220),
-                                    latestTime = last.time.ifBlank { it.latestTime }
-                                )
-                            } else it
-                        }
-                        Store.saveItems(this@DetailActivity, items)
-                    }
-                }
                 binding.container.removeAllViews()
-                // 从完整轨迹解析取件码（列表文本里可能没有）
-                if (item.pickupCode.isBlank()) {
-                    val code = GoodsPresentation.pickupCodeFromParts(
-                        detail.data.map { it.context } + item.latestText
-                    )
-                    if (!code.isNullOrBlank()) {
-                        val items = Store.items(this@DetailActivity).map {
-                            if (it.mailNo == item.mailNo) it.copy(pickupCode = code) else it
-                        }
-                        Store.saveItems(this@DetailActivity, items)
-                    }
+                // 从完整轨迹解析取件码（列表文本里可能没有），并与轨迹快照原子合并
+                val extractedPickup = GoodsPresentation.pickupCodeFromParts(
+                    detail.data.map { it.context } + item.latestText
+                ).orEmpty()
+                val currentItem = Store.updateItem(this@DetailActivity, item.mailNo) { cur ->
+                    val merged = TrackingSnapshot.merge(cur, detail)
+                    if (merged.pickupCode.isBlank() && extractedPickup.isNotBlank()) {
+                        merged.copy(pickupCode = extractedPickup)
+                    } else merged
+                } ?: TrackingSnapshot.merge(item, detail).let { merged ->
+                    if (merged.pickupCode.isBlank() && extractedPickup.isNotBlank()) {
+                        merged.copy(pickupCode = extractedPickup)
+                    } else merged
                 }
-                addHeader(binding.container, item)
+                addHeader(binding.container, currentItem)
                 if (detail.data.isEmpty()) {
                     binding.container.addView(text("暂无物流轨迹"))
                 } else {
                     addTimeline(binding.container, detail)
-                    val eta = EtaParser.extract(detail.data.joinToString(" ") { it.context })
-                    if (eta.isNotBlank() && eta != item.eta) {
-                        val items = Store.items(this@DetailActivity).map {
-                            if (it.mailNo == item.mailNo) it.copy(eta = eta) else it
-                        }
-                        Store.saveItems(this@DetailActivity, items)
-                    }
-                    val statusChanged = item.aiProgressAt.isEmpty() || item.aiProgressAt != item.latestTime
                     when {
                         // 已完成：进度即 100%，不再调用 AI 计算（省 2~5s 时延与 token）
-                        item.state == 3 -> {
+                        currentItem.state == 3 || currentItem.stateNum == 107 -> {
                             headerProgressText?.text = "运输进度：100%"
                             headerProgressBar?.isIndeterminate = false
                             headerProgressBar?.setProgressCompat(100, true)
                         }
+                        // 待取件（快递柜/驿站）：已送达待自提，无需重复预测未来送达时间
+                        isAwaitingPickup(currentItem) -> {
+                            headerProgressText?.text = "运输进度：95%"
+                            headerProgressBar?.isIndeterminate = false
+                            headerProgressBar?.setProgressCompat(95, true)
+                        }
                         // 已终止/异常：维持「已终止」文案，无需进度
-                        item.state == 4 || item.stateNum in 108..111 -> {}
-                        item.aiProgress < 0 || statusChanged -> computeAiProgress(
-                            item,
-                            detail.data.joinToString("\n") { "${it.time} ${it.context}" }
+                        currentItem.state == 4 || currentItem.stateNum in 108..111 -> {}
+                        TransportPrediction.needsRefresh(currentItem, Store.addressForItem(this@DetailActivity, currentItem)) -> computeAiProgress(
+                            currentItem,
+                            AiClient.formatTrajectory(detail.data)
                         )
                     }
                 }
@@ -277,6 +280,8 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private fun addHeader(container: LinearLayout, item: ExpressItem) {
+        headerEtaText = null
+        predictionStatus = null
         val card = MaterialCardView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -330,18 +335,10 @@ class DetailActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(18))
         }
-        val icon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(14) }
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            setBackgroundResource(R.drawable.bg_status_chip)
-            load(item.iconUrl) {
-                crossfade(true)
-                placeholder(R.drawable.ic_package)
-                error(R.drawable.ic_package)
-                transformations(CircleCropTransformation())
-            }
-            if (item.iconUrl.isBlank()) setImageResource(R.drawable.ic_package)
+        val icon = ParcelThumbnail(this).apply {
+            val size = resources.getDimensionPixelSize(R.dimen.parcel_thumbnail_size)
+            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = dp(12) }
+            bind(item.iconUrl)
         }
         row.addView(icon)
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -355,7 +352,35 @@ class DetailActivity : AppCompatActivity() {
             textSize = 13f
             setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.textColorSecondary, Color.GRAY))
             setPadding(0, dp(4), 0, 0)
+            isClickable = true
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("快递单号", item.mailNo))
+                Toast.makeText(this@DetailActivity, "已复制单号 ${item.mailNo}", Toast.LENGTH_SHORT).show()
+            }
         })
+        if (item.pickupCode.isNotBlank()) {
+            texts.addView(TextView(this).apply {
+                text = "取件码：${item.pickupCode}（点击复制）"
+                textSize = 13f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.colorPrimary, Color.BLUE))
+                setPadding(0, dp(4), 0, 0)
+                isClickable = true
+                setOnClickListener {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("取件码", item.pickupCode))
+                    Toast.makeText(this@DetailActivity, "已复制取件码 ${item.pickupCode}", Toast.LENGTH_SHORT).show()
+                }
+            })
+        }
+        if (item.carrierName.isNotBlank()) {
+            texts.addView(TextView(this).apply {
+                text = "承运商：${item.carrierName}"
+                textSize = 12f
+                setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.textColorSecondary, Color.GRAY))
+            })
+        }
         if (item.accountLabel.isNotBlank()) {
             texts.addView(TextView(this).apply {
                 text = "来自绑定：${item.accountLabel}"
@@ -391,6 +416,7 @@ class DetailActivity : AppCompatActivity() {
         content.addView(row)
         val holder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         goodsHolder = holder
+        goodsItem = item
         content.addView(holder)
         refreshGoods(item)
 
@@ -435,24 +461,29 @@ class DetailActivity : AppCompatActivity() {
             }
             headerProgressBar = bar
             content.addView(bar)
-            val eta = item.eta.ifBlank { item.aiEta }
-            if (eta.isNotBlank()) {
-                val etaText = TextView(this).apply {
-                    text = "预计送达：$eta"
-                    textSize = 14f
-                    setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.colorPrimary, Color.BLUE))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        leftMargin = dp(18)
-                        rightMargin = dp(18)
-                        bottomMargin = dp(18)
-                    }
+            val eta = item.arrivalText()
+            val etaText = TextView(this).apply {
+                text = "预计送达：$eta"
+                visibility = if (eta.isBlank()) View.GONE else View.VISIBLE
+                textSize = 14f
+                setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.colorPrimary, Color.BLUE))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    leftMargin = dp(18)
+                    rightMargin = dp(18)
+                    bottomMargin = dp(18)
                 }
-                headerEtaText = etaText
-                content.addView(etaText)
             }
+            headerEtaText = etaText
+            content.addView(etaText)
+            predictionStatus = TextView(this).apply {
+                visibility = View.GONE
+                textSize = 12f
+                setPadding(dp(18), 0, dp(18), dp(12))
+                setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.textColorSecondary, Color.GRAY))
+            }.also { content.addView(it) }
         } else {
             content.addView(View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)).apply {
@@ -478,78 +509,59 @@ class DetailActivity : AppCompatActivity() {
             holder.addView(goodsRow(cached))
             return
         }
-        val isJd = item.provider == "JingDong" || item.companyCode.startsWith("JD")
-        val isPdd = item.source == "pdd"
-        val canResolve = when {
-            isJd -> Store.accounts(this, Store.CH_JD).any { it.enabled }
-            isPdd -> Store.accounts(this, Store.CH_PDD).any { it.enabled }
-            else -> Store.accounts(this, Store.CH_TAOBAO).any { it.enabled }
+        val initial = OrderGoodsLookup.initialStatus(this, item)
+        val status = initial ?: goodsStatus
+        val message = when {
+            status == OrderGoodsLookup.Status.LOGIN_REQUIRED -> "商品名待同步 · 去平台登录"
+            status == OrderGoodsLookup.Status.NO_ACCESS -> status.message
+            else -> null
         }
-        if (canResolve && resolveAttempted.add(item.mailNo)) {
-            startResolve(item, silent = true)
+        if (message != null) {
+            holder.addView(TextView(this).apply {
+                text = message
+                textSize = 13f
+                setTextColor(MaterialColors.getColor(this@DetailActivity, android.R.attr.textColorSecondary, Color.GRAY))
+                setPadding(dp(18), 0, dp(18), dp(8))
+                if (status == OrderGoodsLookup.Status.LOGIN_REQUIRED) {
+                    isFocusable = true
+                    setOnClickListener { openGoodsPlatform(item) }
+                }
+            })
         }
+        if (initial == null && resolveAttempted.add(item.mailNo)) startResolve(item, silent = true)
     }
 
     private fun startResolve(item: ExpressItem, silent: Boolean = false) {
-        val isJd = item.provider == "JingDong" || item.companyCode.startsWith("JD")
-        val isPdd = item.source == "pdd"
-        if (isJd && Store.accounts(this, Store.CH_JD).none { it.enabled }) {
-            if (!silent) Toast.makeText(this, "请先在 设置 → 京东登录 · 商品溯源 完成京东登录", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (isPdd && Store.accounts(this, Store.CH_PDD).none { it.enabled }) {
-            if (!silent) Toast.makeText(this, "请先在 设置 → 拼多多登录 完成拼多多登录", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (!isJd && !isPdd && Store.accounts(this, Store.CH_TAOBAO).none { it.enabled }) {
-            if (!silent) Toast.makeText(this, "请先在 设置 → 淘宝登录 · 菜鸟溯源 完成淘宝登录", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (resolving) {
-            if (!silent) Toast.makeText(this, "正在解析商品信息，请稍候…", Toast.LENGTH_SHORT).show()
-            return
-        }
+        if (resolving) return
         resolving = true
-        if (!silent) Toast.makeText(this, "开始溯源，稍候几秒…", Toast.LENGTH_SHORT).show()
-        // 多源绑定：按件归属账号取凭证
-        val account = Store.accountForItem(this, item)
-        val jdCookies = account?.let { Store.cookieOf(it.payload) } ?: Store.jdCookies(this)
-        val tbCookies = account?.let { Store.cookieOf(it.payload) } ?: Store.tbCookies(this)
-        val pddCookies = account?.let { Store.cookieOf(it.payload) } ?: Store.pddCookies(this)
-        val done: (com.halo.expressassistant.data.JdGoods?) -> Unit = { goods ->
-            resolving = false
-            if (goods != null && goods.name.isNotBlank()) {
-                val map = Store.jdGoods(this).toMutableMap()
-                map[item.mailNo] = goods
-                Store.saveJdGoods(this, map)
+        resolveAttempted.add(item.mailNo)
+        lifecycleScope.launch {
+            try {
+                val status = OrderGoodsLookup.lookup(this@DetailActivity, item, force = !silent)
+                goodsStatus = status
                 if (!silent) {
-                    Toast.makeText(this, "已解析：${goods.name.take(20)}…", Toast.LENGTH_LONG).show()
-                }
-                // 长名即时优化成卡片一行短名
-                if (goods.shortName.isBlank() && goods.name.length > 12) {
-                    CoroutineScope(Dispatchers.Main).launch {
-                        GoodsPresentation.shortNameOf(this@DetailActivity, item.mailNo, goods.name)
-                        if (!isFinishing) refreshGoods(item)
+                    if (status == OrderGoodsLookup.Status.LOGIN_REQUIRED) {
+                        openGoodsPlatform(item)
+                    } else {
+                        Toast.makeText(this@DetailActivity, status.message, Toast.LENGTH_SHORT).show()
                     }
                 }
-            } else if (!silent) {
-                Toast.makeText(this, "没有解析到商品信息（该件可能没有商品数据，或登录已过期）", Toast.LENGTH_LONG).show()
-            }
-            if (!isFinishing) refreshGoods(item)
-        }
-        if (isJd) {
-            JdOrderResolver.resolveWith(this, jdCookies, item.mailNo, done)
-        } else if (isPdd) {
-            kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch {
-                val goods = PddTraceFetcher.resolveGoodsWith(this@DetailActivity, item, pddCookies)
-                done(goods)
-            }
-        } else {
-            kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch {
-                val goods = CaiNiaoGoodsResolver.resolveWith(tbCookies, item.mailNo)
-                done(goods)
+                if (status == OrderGoodsLookup.Status.FOUND) {
+                    val goods = Store.jdGoods(this@DetailActivity)[item.mailNo]
+                    if (goods != null && goods.shortName.isBlank() && goods.name.length > 12) {
+                        lifecycleScope.launch { GoodsPresentation.shortNameOf(this@DetailActivity, item.mailNo, goods.name) }
+                    }
+                }
+                if (!isFinishing) refreshGoods(item)
+            } finally {
+                resolving = false
             }
         }
+    }
+
+    private fun openGoodsPlatform(item: ExpressItem) {
+        startActivity(Intent(this, SettingsActivity::class.java)
+            .putExtra(SettingsActivity.EXTRA_PLATFORM, OrderGoodsLookup.channelOf(item)))
     }
 
     private fun onTraceClicked(item: ExpressItem) {
@@ -603,15 +615,10 @@ class DetailActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), dp(2), dp(18), dp(12))
         }
-        row.addView(ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(10) }
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundResource(R.drawable.bg_status_chip)
-            load(goods.imageUrl) {
-                crossfade(true)
-                placeholder(R.drawable.ic_package)
-                error(R.drawable.ic_package)
-            }
+        row.addView(ParcelThumbnail(this).apply {
+            val size = resources.getDimensionPixelSize(R.dimen.parcel_thumbnail_size)
+            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = dp(12) }
+            bind(goods.imageUrl)
         })
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
@@ -675,7 +682,7 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private fun addTimeline(container: LinearLayout, detail: ExpressDetail) {
-        val points = detail.data
+        val points = TrackingSnapshot.ordered(detail.data)
         for (i in points.indices) {
             val p = points[i]
             val isLast = i == points.size - 1
@@ -740,36 +747,48 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private suspend fun computeAiProgress(item: ExpressItem, trajectory: String) {
-        val (progress, eta) = AiClient.computeProgress(
-            this, item, trajectory,
-            Store.addressForItem(this, item)
-        )
-        if (progress < 0) {
-            headerProgressText?.text = "运输进度：--"
-            headerProgressBar?.isIndeterminate = false
-            return
-        }
-        val items = Store.items(this).map {
-            if (it.mailNo == item.mailNo) {
-                it.copy(
-                    aiProgress = progress,
-                    aiEta = eta,
-                    aiProgressAt = it.latestTime
-                )
-            } else {
-                it
+        try {
+            val prediction = AiClient.computeProgress(this, item, trajectory, Store.addressForItem(this, item))
+            if (!prediction.valid) {
+                showPredictionFailure(item, trajectory, "本次未获得可靠的 AI 预测，点击重试")
+                return
             }
+            val saved = Store.updateItem(this, item.mailNo) {
+                prediction.applyTo(it, Store.addressForItem(this, it))
+            } ?: item
+            val progress = displayProgress(saved)
+            headerProgressText?.text = if (progress >= 0) "运输进度：$progress%" else "运输进度：暂无预测"
+            headerProgressBar?.isIndeterminate = false
+            if (progress >= 0) headerProgressBar?.setProgressCompat(progress, true)
+            val eta = saved.arrivalText()
+            headerEtaText?.text = "预计送达：$eta"
+            headerEtaText?.visibility = if (eta.isBlank()) View.GONE else View.VISIBLE
+            predictionStatus?.visibility = View.GONE
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Prediction is optional: its failure must never erase real tracking data.
+            showPredictionFailure(item, trajectory, PredictionFailure.message(e))
         }
-        Store.saveItems(this, items)
-        // AI ETA 实时外显：落库即刷新桌面小组件（App 内列表在返回首页 onResume 时 reload）
-        com.halo.expressassistant.widget.ExpressWidgetProvider.updateAll(this)
-        headerProgressText?.text = "运输进度：$progress%"
+    }
+
+    private fun showPredictionFailure(item: ExpressItem, trajectory: String, message: String) {
+        val current = Store.items(this).firstOrNull { it.mailNo == item.mailNo } ?: item
+        val progress = displayProgress(current)
+        headerProgressText?.text = if (progress >= 0) "运输进度：$progress%" else "运输进度：暂无预测"
         headerProgressBar?.isIndeterminate = false
-        headerProgressBar?.setProgressCompat(progress, true)
-        if (eta.isNotBlank()) {
-            val displayEta = if (item.eta.isNotBlank()) item.eta else eta
-            headerEtaText?.text = "预计送达：$displayEta"
-            headerEtaText?.visibility = View.VISIBLE
+        predictionStatus?.apply {
+            text = message
+            visibility = View.VISIBLE
+            isClickable = true
+            setOnClickListener {
+                text = "正在重新预测…"
+                isClickable = false
+                lifecycleScope.launch {
+                    val fresh = Store.items(this@DetailActivity).firstOrNull { it.mailNo == item.mailNo } ?: item
+                    computeAiProgress(fresh, trajectory)
+                }
+            }
         }
     }
 

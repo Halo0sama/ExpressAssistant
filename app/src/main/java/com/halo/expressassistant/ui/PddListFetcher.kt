@@ -15,9 +15,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
+import com.halo.expressassistant.api.EtaParser
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.JdGoods
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.TrackingSnapshot
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -91,7 +93,7 @@ object PddListFetcher {
     )
     private val TRACK_KEYS = setOf(
         "tracking_no", "mailNo", "mail_no", "express_no", "logistics_no",
-        "waybill_no", "waybillCode", "trackingNumber", "logistics_sn", "delivery_no"
+        "waybill_no", "waybillCode", "trackingNumber", "tracking_number", "logistics_sn", "delivery_no"
     )
     private val COMPANY_KEYS = setOf(
         "logistics_company_short_name", "logisticsCompanyName", "logistics_company_name",
@@ -122,7 +124,7 @@ object PddListFetcher {
     )
     private val GOODS_NUM_KEYS = setOf("goods_num", "goodsCount", "quantity", "num", "count", "goods_number")
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
     private var scrolling = false
     private var orderSampled = false
 
@@ -185,7 +187,7 @@ object PddListFetcher {
             finished = true
             scrolling = false
             handler.postDelayed({
-                PddWeb.persistSession(act, w, pddCookies)
+                if (err == null && captures.isNotEmpty()) PddWeb.persistSession(act, w, pddCookies, verified = true)
                 PddCapture.detach(w)
                 val (items, goods) = convert(captures, account)
                 Log.i(TAG, "finish items=${items.size} goods=${goods.size} err=$err")
@@ -200,7 +202,7 @@ object PddListFetcher {
                 if (url.contains("login.html") || url.contains("passport") || url.contains("/login") || url.contains("login?")) {
                     // Reauthentication is explicit in Settings; a background sync must not
                     // create a new session or silently bind an account in a different profile.
-                    finish(null, "拼多多登录已失效，请在设置中重新登录")
+                    finish(null, com.halo.expressassistant.api.PlatformSessionExpired.MESSAGE)
                     return
                 }
                 if (url.contains("order") && !url.contains("login.html") && !url.contains("proxy")) {
@@ -443,27 +445,28 @@ object PddListFetcher {
         if (mailNo.isBlank()) return
         val statusText = PddCapture.firstString(obj, STATUS_KEYS)
         val bad = listOf("取消", "关闭", "退款", "售后", "待付款", "未支付", "已取消", "交易关闭")
-        if (bad.any { statusText.contains(it) }) {
-            Log.i(TAG, "skip closed order: $orderId status=$statusText")
-            return
-        }
+        if (bad.any { statusText.contains(it) }) return
+        val latestText = PddCapture.firstStringDeep(obj, TRACK_KEYS_TEXT, 4).ifBlank { statusText.trim() }
+        val latestTime = PddCapture.timeString(PddCapture.firstValueDeep(obj, TRACK_KEYS_TIME, 4))
+        val awaitingPickup = !statusText.contains("签收") && !statusText.contains("已完成") &&
+            !statusText.contains("交易成功") &&
+            (statusText.contains("待取") || statusText.contains("快递柜") || latestText.contains("暂存至") || latestText.contains("待取件"))
         val state = when {
             statusText.contains("签收") || statusText.contains("已完成") ||
                 statusText.contains("交易成功") || statusText.contains("待评价") ||
                 statusText.contains("已评价") -> 3
-            statusText.contains("派送") || statusText.contains("配送") || statusText.contains("派件") -> 5
+            awaitingPickup || statusText.contains("派送") || statusText.contains("配送") || statusText.contains("派件") -> 5
             statusText.contains("待发货") || statusText.contains("未发货") ||
                 statusText.contains("待成团") -> 1
             else -> 0
         }
-        val stateNum = when (state) {
-            3 -> 107
-            5 -> 105
-            1 -> 103
-            else -> 105
+        val stateNum = when {
+            state == 3 -> 107
+            awaitingPickup -> 106
+            state == 5 -> 105
+            state == 1 -> 103
+            else -> 104
         }
-        val latestText = PddCapture.firstStringDeep(obj, TRACK_KEYS_TEXT, 4).ifBlank { statusText.trim() }
-        val latestTime = PddCapture.timeString(PddCapture.firstValueDeep(obj, TRACK_KEYS_TIME, 4))
         val companyName = PddCapture.firstString(obj, COMPANY_KEYS).ifBlank { "拼多多快递" }
         val goods = extractGoods(obj)
         val item = ExpressItem(
@@ -477,6 +480,8 @@ object PddListFetcher {
             stateName = statusText.trim().take(60),
             provider = "Pinduoduo",
             stateNum = stateNum,
+            carrierName = TrackingSnapshot.carrierFromText(latestText),
+            eta = EtaParser.extract(latestText, statusText),
             queryChannel = orderId.ifBlank { mailNo },
             source = "pdd",
             accountId = accountId,
@@ -487,15 +492,42 @@ object PddListFetcher {
         if (goods.name.isNotBlank()) {
             goodsMap[mailNo] = goods
         }
-        Log.i(TAG, "parsed order key=$key mailNo=$mailNo state=$state goods=${goods.name.take(20)}")
+    }
+
+    internal fun goodsForOrder(root: JSONObject, orderId: String, mailNo: String): JdGoods? {
+        if (orderId.isBlank() || PddCapture.authenticatedOrderCount(root) == null) return null
+        val orders = root.optJSONArray("orders") ?: root.optJSONObject("data")?.optJSONArray("orders") ?: return null
+        return (0 until orders.length()).asSequence().mapNotNull(orders::optJSONObject)
+            .mapNotNull { matchedGoods(it, orderId, mailNo) }.firstOrNull()
+    }
+
+    internal fun goodsForOrderDetail(root: JSONObject, orderId: String, mailNo: String): JdGoods? {
+        if (orderId.isBlank() || root.optInt("error_code") != 0 || root.optInt("errorCode") != 0 ||
+            !root.optBoolean("success", true)) return null
+        val data = root.optJSONObject("data") ?: root
+        val order = data.optJSONObject("order_info") ?: data.optJSONObject("order") ?: data
+        // The separate goods_list on detail pages contains recommendations.
+        if (order.optJSONArray("order_goods") == null) return null
+        return matchedGoods(order, orderId, mailNo)
+    }
+
+    private fun matchedGoods(order: JSONObject, orderId: String, mailNo: String): JdGoods? {
+        if (PddCapture.firstString(order, ORDER_KEYS) != orderId) return null
+        val tracking = PddCapture.firstString(order, TRACK_KEYS)
+        if (tracking.isNotBlank() && mailNo != orderId && !tracking.equals(mailNo, ignoreCase = true)) return null
+        return extractGoods(order).takeIf { it.name.isNotBlank() }
     }
 
     private fun extractGoods(obj: JSONObject): JdGoods {
-        val name = PddCapture.firstStringDeep(obj, GOODS_NAME_KEYS, 6)
-        if (name.isBlank()) return JdGoods()
-        var pic = PddCapture.firstStringDeep(obj, GOODS_PIC_KEYS, 6)
+        val entries = obj.optJSONArray("order_goods") ?: obj.optJSONArray("goods_list") ?: obj.optJSONArray("goodsList")
+        val product = (0 until (entries?.length() ?: 0)).asSequence()
+            .mapNotNull { entries?.optJSONObject(it) }
+            .firstOrNull { PddCapture.firstString(it, GOODS_NAME_KEYS).isNotBlank() } ?: obj
+        val name = PddCapture.firstString(product, GOODS_NAME_KEYS).trim()
+        if (name.isBlank() || name.equals("null", true)) return JdGoods()
+        var pic = PddCapture.firstString(product, GOODS_PIC_KEYS)
         if (pic.startsWith("//")) pic = "https:$pic"
-        val count = PddCapture.firstStringDeep(obj, GOODS_NUM_KEYS, 6)
+        val count = PddCapture.firstString(product, GOODS_NUM_KEYS)
         return JdGoods(
             name = name.take(200),
             imageUrl = pic,

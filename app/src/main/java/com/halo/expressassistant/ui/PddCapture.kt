@@ -128,11 +128,13 @@ object PddCapture {
     /** Empty orders are valid too; error pages and unrelated JSON are not authentication. */
     fun authenticatedOrders(body: String): Boolean = authenticatedOrderCount(body) != null
 
-    fun authenticatedOrderCount(body: String): Int? = runCatching {
-        val root = JSONObject(body)
-        if (root.optInt("error_code", 0) != 0 || root.optInt("errorCode", 0) != 0 || !root.optBoolean("success", true)) null
-        else (root.optJSONArray("orders") ?: root.optJSONObject("data")?.optJSONArray("orders"))?.length()
-    }.getOrNull()
+    fun authenticatedOrderCount(body: String): Int? =
+        runCatching { authenticatedOrderCount(JSONObject(body)) }.getOrNull()
+
+    internal fun authenticatedOrderCount(root: JSONObject): Int? {
+        if (root.optInt("error_code", 0) != 0 || root.optInt("errorCode", 0) != 0 || !root.optBoolean("success", true)) return null
+        return (root.optJSONArray("orders") ?: root.optJSONObject("data")?.optJSONArray("orders"))?.length()
+    }
 
     /** 把隐藏 WebView 挂到窗口最底层（不可见、无障碍隔离）；后台 Worker 环境无窗口时跳过 */
     fun attach(act: Context, w: WebView) {

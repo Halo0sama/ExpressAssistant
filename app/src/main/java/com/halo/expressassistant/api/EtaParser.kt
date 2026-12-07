@@ -1,45 +1,39 @@
 package com.halo.expressassistant.api
 
-import java.util.regex.Pattern
+import com.halo.expressassistant.data.DeliveryEta
+import java.time.ZonedDateTime
 
 object EtaParser {
 
-    private val fullPattern = Pattern.compile(
-        "(?:预计)?[【\\[]?\\s*(\\d{1,2})月(\\d{1,2})日\\s*[】\\]]?\\s*(?:[（(]?周[^)）]*[)）])?\\s*(前发货|发货|送达|到达|派送)?"
+    private const val PERIOD = "(?:${DeliveryEta.PERIOD})"
+    private const val CLOCK = "(?:$PERIOD\\s*)?\\d{1,2}(?::\\d{2}(?::\\d{2})?|[点时](?:半|\\d{1,2}分|整)?)"
+    private const val RANGE = "(?:$PERIOD\\s*)?\\d{1,2}(?::\\d{2}|[点时])?\\s*[-–—~～至到]\\s*$CLOCK"
+    private val prediction = Regex(
+        "(预计(?:于|在)?\\s*[【\\[]?\\s*)?(${DeliveryEta.DATE})" +
+            "(\\s*[】\\]]?\\s*(?:[（(](?:周|星期)[^）)]*[）)])?\\s*(?:$RANGE|$CLOCK|$PERIOD)?\\s*(?:之前|前|左右|前后)?)" +
+            "\\s*(送达|送抵|到达|完成派送|派送)?"
     )
-    private val deliveryPattern = Pattern.compile(
-        "(?:预计)?[【\\[]?\\s*(\\d{1,2})月(\\d{1,2})日\\s*[】\\]]?\\s*(?:[（(]?周[^)）]*[)）])?\\s*(送达|到达|派送)"
-    )
-    private val simplePattern = Pattern.compile(
-        "(\\d{1,2})月(\\d{1,2})日(?:[（(]周[^)）]*[)）])?(前发货|发货|送达|到达|派送)"
-    )
-    private val todayPattern = Pattern.compile("预计(今天|明天|后天)(送达|到达|派送)")
-    private val plainDatePattern = Pattern.compile("预计\\s*(\\d{1,2})月(\\d{1,2})日")
 
     fun extract(vararg texts: String?): String {
-        val joined = texts.filterNotNull().joinToString(" ")
-        if (joined.isBlank()) return ""
+        return extractAt(DeliveryEta.now(), *texts)
+    }
 
-        // Prefer explicit delivery/arrival phrases.
-        val delivery = deliveryPattern.matcher(joined)
-        if (delivery.find()) {
-            return "${delivery.group(1)}月${delivery.group(2)}日${delivery.group(3)}"
-        }
-        for (p in listOf(fullPattern, simplePattern, todayPattern)) {
-            val m = p.matcher(joined)
-            if (m.find()) {
-                if (p == todayPattern) {
-                    return "${m.group(1)}${m.group(2)}"
-                }
-                val month = m.group(1)
-                val day = m.group(2)
-                val suffix = if (m.groupCount() >= 3) m.group(3).orEmpty() else ""
-                return "${month}月${day}日${suffix}"
+    /** Anchor today/tomorrow when fetched, rather than reinterpreting them on every display. */
+    fun extractAt(reference: ZonedDateTime, vararg texts: String?): String {
+        for (text in texts.filterNotNull()) {
+            for (match in prediction.findAll(text)) {
+                val forecast = match.groupValues[1].isNotBlank()
+                val verb = match.groupValues[4]
+                if (verb == "派送") continue
+                if (!forecast && verb !in setOf("送达", "送抵")) continue
+                val rest = text.substring(match.range.last + 1).trimStart()
+                if (verb == "到达" && Regex("中转|转运|分拨|集散|处理中心|机场|航空港|车站")
+                        .containsMatchIn(rest.takeWhile { it !in "，,。；;\n" }.take(24))) continue
+                if (rest.startsWith("发货") || rest.startsWith("出库") || rest.startsWith("揽收")) continue
+                if (verb.isBlank() && rest.isNotBlank() && rest.first() !in "，,。;；、！？!?\n）)]") continue
+                val parsed = DeliveryEta.parse(match.value, reference) ?: continue
+                return parsed.storage().trim()
             }
-        }
-        val m = plainDatePattern.matcher(joined)
-        if (m.find()) {
-            return "${m.group(1)}月${m.group(2)}日"
         }
         return ""
     }

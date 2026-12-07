@@ -1,12 +1,17 @@
 package com.halo.expressassistant.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import com.halo.expressassistant.data.DeliveryEta
+import com.halo.expressassistant.data.JdGoods
+import com.halo.expressassistant.data.isAwaitingPickup
+import com.halo.expressassistant.data.sectionKeyOf
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
-import coil.load
-import coil.transform.CircleCropTransformation
-import com.halo.expressassistant.R
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.Store
 import com.halo.expressassistant.databinding.ItemExpressBinding
@@ -25,11 +30,13 @@ class ExpressAdapter(
     private val rows = mutableListOf<Row>()
     private var page = PAGE_TRANSPORT
     private var allItems: List<ExpressItem> = emptyList()
+    private var goodsCache: Map<String, JdGoods>? = null
     private var windowStart = -1
     private var windowCount = -1
 
     fun submit(list: List<ExpressItem>) {
         allItems = list
+        goodsCache = null
         rebuild()
     }
 
@@ -67,6 +74,7 @@ class ExpressAdapter(
         when (page) {
             PAGE_TRANSPORT -> {
                 val delivering = allItems.filter { bucket(it) == 2 }
+                    .sortedByDescending { if (isAwaitingPickup(it)) 1 else 0 }
                 val after = allItems.filter { bucket(it) == 0 }
                 val before = allItems.filter { bucket(it) == 1 }
                 if (delivering.isNotEmpty()) {
@@ -110,29 +118,12 @@ class ExpressAdapter(
         items.subList(start, end).forEach { rows.add(Row.Item(it)) }
     }
 
-    private fun bucket(item: ExpressItem): Int {
-        when (item.partitionOverride) {
-            "delivering" -> return 2
-            "shipped" -> return 0
-            "notshipped" -> return 1
-            "done" -> return 3
-            "abnormal" -> return 4
-        }
-        return when (item.stateNum) {
-            101, 103 -> 1
-            102, 104 -> 0
-            105 -> 2
-            106, 107 -> 3
-            108, 109, 110, 111 -> 4
-            else -> when {
-                item.state == 3 -> 3
-                item.state == 1 -> 1
-                item.state == 5 -> 2
-                item.state == 4 -> 4
-                item.state == 0 -> 0
-                else -> 4
-            }
-        }
+    private fun bucket(item: ExpressItem): Int = when (sectionKeyOf(item)) {
+        "delivering" -> 2
+        "shipped" -> 0
+        "notshipped" -> 1
+        "done" -> 3
+        else -> 4
     }
 
     fun hasDone(): Boolean = allItems.any { bucket(it) == 3 }
@@ -169,9 +160,11 @@ class ExpressAdapter(
     inner class ItemHolder(private val binding: ItemExpressBinding) : RecyclerView.ViewHolder(binding.root) {
         fun bind(item: ExpressItem) {
             Paper.styleCard(binding.root.context, binding.root)
-            // 溯源商品替换卡片外显：标题=短名(或原名)，图标=商品图
-            val goods = Store.jdGoods(binding.root.context)[item.mailNo]
-            val goodsTitle = goods?.shortName?.ifBlank { goods?.name }.orEmpty()
+            // 溯源商品替换卡片外显：标题=短名(或原名)，图标=商品图（按提交周期缓存，避免滚动重复解析 JSON）
+            val ctx = binding.root.context
+            val goodsMap = goodsCache ?: Store.jdGoods(ctx).also { goodsCache = it }
+            val goods = goodsMap[item.mailNo]
+            val goodsTitle = goods?.shortName?.ifBlank { goods.name }.orEmpty()
             binding.company.text = goodsTitle.ifBlank { item.companyName }
             binding.mailNo.text = item.mailNo
             binding.latest.text = item.latestText.ifBlank { "点击查看详情" }
@@ -183,30 +176,23 @@ class ExpressAdapter(
             binding.traceDivider.visibility = if (showTraceLine) android.view.View.VISIBLE else android.view.View.GONE
             binding.reason.text = reasonText(item)
             binding.reason.visibility = if (page == PAGE_ABNORMAL) android.view.View.VISIBLE else android.view.View.GONE
-            val etaText = item.eta.ifBlank { item.aiEta }
-            binding.eta.text = if (etaText.isBlank()) "预计送达" else etaText
-            binding.eta.visibility = if (etaText.isNotBlank()) android.view.View.VISIBLE else android.view.View.GONE
+            val etaText = DeliveryEta.cardText(item)
+            binding.eta.text = etaText
+            binding.eta.visibility = if (etaText.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
             val goodsPic = goods?.imageUrl.orEmpty()
-            if (goodsPic.isNotBlank()) {
-                binding.icon.load(goodsPic) {
-                    crossfade(true)
-                    placeholder(R.drawable.ic_package)
-                    error(R.drawable.ic_package)
-                }
-            } else {
-                binding.icon.load(item.iconUrl) {
-                    crossfade(true)
-                    placeholder(R.drawable.ic_package)
-                    error(R.drawable.ic_package)
-                    transformations(CircleCropTransformation())
-                }
-                if (item.iconUrl.isBlank()) {
-                    binding.icon.setImageResource(R.drawable.ic_package)
-                }
-            }
-            // 聚合取件码
+            binding.icon.bind(goodsPic.ifBlank { item.iconUrl })
+            // 聚合取件码（点击直接复制）
             binding.pickup.text = if (item.pickupCode.isNotBlank()) "取件码 ${item.pickupCode}" else ""
             binding.pickup.visibility = if (item.pickupCode.isNotBlank()) android.view.View.VISIBLE else android.view.View.GONE
+            if (item.pickupCode.isNotBlank()) {
+                binding.pickup.setOnClickListener {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("取件码", item.pickupCode))
+                    Toast.makeText(ctx, "已复制取件码 ${item.pickupCode}", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                binding.pickup.setOnClickListener(null)
+            }
             binding.checkbox.visibility = android.view.View.GONE
             binding.root.setOnClickListener { onClick(item) }
             binding.root.setOnLongClickListener {

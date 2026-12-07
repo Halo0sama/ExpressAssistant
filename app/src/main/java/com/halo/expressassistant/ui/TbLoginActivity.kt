@@ -9,7 +9,6 @@ import android.os.Looper
 import android.text.method.ScrollingMovementMethod
 import android.util.Log
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -31,6 +30,7 @@ class TbLoginActivity : Activity() {
     }
 
     private var web: WebView? = null
+    private lateinit var browser: OrderLoginBrowser
     private lateinit var output: TextView
     private var working = false
     private var pollHandler: Handler? = null
@@ -39,7 +39,7 @@ class TbLoginActivity : Activity() {
         override fun run() {
             val h = pollHandler ?: return
             if (working || isFinishing) return
-            val cookies = CookieManager.getInstance().getCookie("https://h5.m.taobao.com") ?: ""
+            val cookies = browser.cookies.getCookie("https://h5.m.taobao.com") ?: ""
             val map = parseCookies(cookies)
             val loggedIn = !map["cookie2"].isNullOrBlank() && (!map["unb"].isNullOrBlank() || !map["cookie1"].isNullOrBlank())
             if (loggedIn) {
@@ -84,37 +84,19 @@ class TbLoginActivity : Activity() {
         s.loadWithOverviewMode = true
         s.userAgentString = "Mozilla/5.0 (Linux; Android 16; 25102RKBEC Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(w, true)
-
-        // 统一根治：登录页打开即清全部 WebView Cookie（必须 removeAllCookies：
-        // 淘宝/京东会话是域级 .taobao.com/.jd.com cookie，按 host 逐键 expire 删不掉）
-        cm.removeAllCookies(null)
-        cm.flush()
-        Log.i(TAG, "tb login opened -> removed all webview cookies")
-
+        browser = OrderLoginBrowser(w, "taobao", ".taobao.com",
+            listOf("https://h5.m.taobao.com", "https://login.m.taobao.com"),
+            listOf("cookie1", "cookie2", "unb", "_m_h5_tk", "_m_h5_tk_enc"))
         w.webViewClient = object : WebViewClient() {
-            private var storageCleared = false
             override fun onPageFinished(view: WebView, url: String) {
-                append("页面: $url\n")
-                Log.i(TAG, "page: $url")
-                logCookieKeys()
-                if (!storageCleared) {
-                    // 根治自动登录：清除本页 localStorage/sessionStorage（会话指纹常存这里，
-                    // 清 Cookie 后被页面 JS 写回 cookie 导致“未输入就登录成功”）→ 重载为真实登录页
-                    storageCleared = true
-                    view.evaluateJavascript("try{localStorage.clear();sessionStorage.clear();}catch(e){}", null)
-                    view.evaluateJavascript("try{localStorage.clear();sessionStorage.clear();}catch(e){}") {
-                        view.postDelayed({ view.reload() }, 300)
-                    }
-                }
+                val page = android.net.Uri.parse(url)
+                Log.i(TAG, "page host=${page.host} path=${page.path}")
             }
         }
         w.webChromeClient = object : WebChromeClient() {}
 
         pollHandler = Handler(Looper.getMainLooper()).also { it.postDelayed(pollRunnable, 2000) }
-        w.loadUrl(LOGIN_URL)
+        browser.open(w, LOGIN_URL)
     }
 
     private fun tryLogin(cookies: String) {
@@ -122,6 +104,7 @@ class TbLoginActivity : Activity() {
         working = true
         Log.i(TAG, "tryLogin cookie keys: " + parseCookies(cookies).keys.joinToString(","))
         // 多源绑定：每次登录 = 追加一个可绑定的账号
+        browser.cookies.flush()
         Store.addTbAccount(this, cookies)
         runOnUiThread {
             Toast.makeText(this, "淘宝登录成功，已绑定新账号", Toast.LENGTH_LONG).show()
@@ -137,16 +120,6 @@ class TbLoginActivity : Activity() {
             if (kv.size == 2) map[kv[0]] = kv[1]
         }
         return map
-    }
-
-    private fun logCookieKeys() {
-        val cookies = CookieManager.getInstance().getCookie("https://h5.m.taobao.com") ?: ""
-        val sb = StringBuilder("cookie keys:")
-        for (part in cookies.split(";")) {
-            val k = part.trim().split("=", limit = 2)[0]
-            if (k.isNotEmpty()) sb.append(' ').append(k)
-        }
-        Log.i(TAG, sb.toString())
     }
 
     private fun append(s: String) {

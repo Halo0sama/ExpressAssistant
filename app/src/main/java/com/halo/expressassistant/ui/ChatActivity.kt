@@ -1,5 +1,6 @@
 package com.halo.expressassistant.ui
 
+import com.halo.expressassistant.data.arrivalText
 import android.app.AlarmManager
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -25,6 +26,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
@@ -45,6 +47,8 @@ import com.halo.expressassistant.data.ChatMessage
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.ReportSchedule
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.isAwaitingPickup
+import com.halo.expressassistant.data.sectionKeyOf
 import com.halo.expressassistant.databinding.ActivityChatBinding
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +63,7 @@ import java.util.Calendar
 class ChatActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityChatBinding
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scope get() = lifecycleScope
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Themes.apply(this)
@@ -523,9 +527,11 @@ class ChatActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val goods = Store.jdGoods(this)[item.mailNo]
+        val titleText = goods?.shortName?.ifBlank { goods.name }.orEmpty().ifBlank { item.companyName }
         texts.addView(
             TextView(this).apply {
-                text = item.companyName
+                text = titleText
                 textSize = 15f
                 typeface = Typeface.DEFAULT_BOLD
             }
@@ -537,8 +543,14 @@ class ChatActivity : AppCompatActivity() {
                 setTextColor(onSurfaceVariant())
             }
         )
-        val etaText = item.eta.ifBlank { item.aiEta }
-        val state = item.stateLabel() + if (etaText.isNotBlank()) " · 预计 $etaText" else ""
+        val etaText = item.arrivalText()
+        val extra = when {
+            item.pickupCode.isNotBlank() -> " · 取件码 ${item.pickupCode}"
+            isAwaitingPickup(item) -> " · 待取件"
+            etaText.isNotBlank() -> " · 预计 $etaText"
+            else -> ""
+        }
+        val state = item.stateLabel() + extra
         texts.addView(
             TextView(this).apply {
                 text = state
@@ -616,7 +628,7 @@ class ChatActivity : AppCompatActivity() {
             ),
             tool(
                 "sync_packages",
-                "触发一次小米同步刷新快递列表",
+                "触发一次全渠道同步刷新快递列表（小米/京东/淘宝/拼多多）",
                 JSONObject()
             ),
             tool(
@@ -636,53 +648,61 @@ class ChatActivity : AppCompatActivity() {
 
     private fun executeTool(name: String, args: JSONObject): String {
         val items = Store.items(this)
+        val goodsMap = Store.jdGoods(this)
         return when (name) {
             "list_packages" -> JSONArray().apply {
-                for (it in items) put(
-                    JSONObject()
-                        .put("mailNo", it.mailNo)
-                        .put("companyName", it.companyName)
-                        .put("state", it.stateLabel())
-                        .put("eta", it.eta)
-                        .put("tracked", it.tracked)
-                )
+                for (it in items) {
+                    val g = goodsMap[it.mailNo]
+                    put(
+                        JSONObject()
+                            .put("mailNo", it.mailNo)
+                            .put("companyName", it.companyName)
+                            .put("goodsName", g?.shortName?.ifBlank { g.name }.orEmpty())
+                            .put("carrierName", it.carrierName)
+                            .put("source", it.source)
+                            .put("section", sectionKeyOf(it))
+                            .put("state", it.stateLabel())
+                            .put("eta", it.arrivalText())
+                            .put("pickupCode", it.pickupCode)
+                            .put("tracked", it.tracked)
+                    )
+                }
             }.toString()
 
             "package_detail" -> {
                 val item = items.firstOrNull { it.mailNo == args.optString("mailNo") }
                     ?: return JSONObject().put("error", "未找到该快递").toString()
-                val detail = runBlocking { XiaomiDetail.fetch(this@ChatActivity, item) }
+                val detail = runBlocking { SyncEngine.fetchDetail(this@ChatActivity, item) }
                 JSONObject()
                     .put("mailNo", detail.mailNo)
                     .put("companyName", detail.companyName)
+                    .put("carrierName", item.carrierName)
+                    .put("source", item.source)
                     .put("state", detail.state)
-                    .put("eta", item.eta)
+                    .put("eta", item.arrivalText())
+                    .put("pickupCode", item.pickupCode)
                     .put("points", JSONArray().apply {
-                        for (p in detail.data) put(JSONObject().put("time", p.time).put("context", p.context))
+                        for (p in detail.data) put(JSONObject().put("time", p.formattedTime.ifBlank { p.time }).put("context", p.context))
                     })
                     .toString()
             }
 
             "rename_package" -> {
                 val mailNo = args.optString("mailNo")
-                val name = args.optString("name").trim()
-                if (name.isEmpty()) return JSONObject().put("error", "名称不能为空").toString()
-                Store.saveItems(
-                    this,
-                    items.map { if (it.mailNo == mailNo) it.copy(companyName = name) else it }
-                )
-                JSONObject().put("ok", true).put("mailNo", mailNo).put("name", name).toString()
+                val newName = args.optString("name").trim()
+                if (newName.isEmpty()) return JSONObject().put("error", "名称不能为空").toString()
+                val updated = Store.updateItem(this, mailNo) { it.copy(companyName = newName) }
+                    ?: return JSONObject().put("error", "未找到该快递：$mailNo").toString()
+                JSONObject().put("ok", true).put("mailNo", updated.mailNo).put("name", newName).toString()
             }
 
             "set_package_status" -> {
                 val mailNo = args.optString("mailNo")
                 val status = args.optString("status").trim()
                 if (status.isEmpty()) return JSONObject().put("error", "状态不能为空").toString()
-                Store.saveItems(
-                    this,
-                    items.map { if (it.mailNo == mailNo) it.copy(stateOverride = status) else it }
-                )
-                JSONObject().put("ok", true).put("mailNo", mailNo).put("status", status).toString()
+                val updated = Store.updateItem(this, mailNo) { it.copy(stateOverride = status) }
+                    ?: return JSONObject().put("error", "未找到该快递：$mailNo").toString()
+                JSONObject().put("ok", true).put("mailNo", updated.mailNo).put("status", status).toString()
             }
 
             "set_package_section" -> {
@@ -695,29 +715,30 @@ class ChatActivity : AppCompatActivity() {
                     "异常" -> "abnormal"
                     else -> return JSONObject().put("error", "分区只能是：派送中、已发货、未发货、完成、异常").toString()
                 }
-                Store.saveItems(
-                    this,
-                    items.map { if (it.mailNo == mailNo) it.copy(partitionOverride = key) else it }
-                )
-                JSONObject().put("ok", true).put("mailNo", mailNo).put("section", key).toString()
+                val updated = Store.updateItem(this, mailNo) { it.copy(partitionOverride = key) }
+                    ?: return JSONObject().put("error", "未找到该快递：$mailNo").toString()
+                JSONObject().put("ok", true).put("mailNo", updated.mailNo).put("section", key).toString()
             }
 
             "set_package_track" -> {
                 val mailNo = args.optString("mailNo")
                 val tracked = args.optBoolean("tracked")
-                Store.saveItems(
-                    this,
-                    items.map {
-                        if (it.mailNo == mailNo) {
-                            if (tracked) it.copy(tracked = true, notifiedText = it.latestText, notifiedTime = it.latestTime)
-                            else it.copy(tracked = false)
-                        } else it
-                    }
-                )
-                JSONObject().put("ok", true).put("mailNo", mailNo).put("tracked", tracked).toString()
+                if (tracked) Store.ensurePollingDefault(this)
+                val updated = Store.updateItem(this, mailNo) {
+                    if (tracked) it.copy(tracked = true, notifiedText = it.latestText, notifiedTime = it.latestTime)
+                    else it.copy(tracked = false)
+                } ?: return JSONObject().put("error", "未找到该快递：$mailNo").toString()
+                JSONObject().put("ok", true).put("mailNo", updated.mailNo).put("tracked", tracked).toString()
             }
 
-            "sync_packages" -> JSONObject().put("ok", true).put("message", runBlocking { XiaomiSync.sync(this@ChatActivity) }).toString()
+            "sync_packages" -> {
+                val report = runBlocking { SyncEngine.sync(this@ChatActivity) }
+                val summary = report.statuses.joinToString("；") { s ->
+                    if (s.error != null) "${s.channel}: 失败(${s.error})" else "${s.channel}: ${s.count}件"
+                }
+                JSONObject().put("ok", true).put("total", report.total)
+                    .put("message", "同步完成，共 ${report.total} 件（$summary）").toString()
+            }
 
             "memory_save" -> {
                 val fact = args.optString("fact")

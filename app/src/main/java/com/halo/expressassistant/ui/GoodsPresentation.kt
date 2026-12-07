@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Log
 import com.halo.expressassistant.ai.AiClient
 import com.halo.expressassistant.data.ExpressItem
-import com.halo.expressassistant.data.JdGoods
 import com.halo.expressassistant.data.Store
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,13 +17,25 @@ object GoodsPresentation {
     private const val TAG = "GoodsPres"
     private const val MAX_NAME_LEN = 12
 
-    private val pickupRe = Regex("""(取件码|取货码|提货码|自提码|驿站码|取件验证码)[:：\s]*([A-Za-z0-9][A-Za-z0-9\-]{1,12})""")
+    private val pickupRe = Regex("""(?:取件码|取货码|提货码|自提码|驿站码|取件验证码|取件号)(?:为|是)?[:：\s【\[\(（]*([A-Za-z0-9](?:[A-Za-z0-9\-]{0,14}[A-Za-z0-9])?)""")
+    private val pingPickupRe = Regex("""凭[:：\s【\[\(（]*([A-Za-z0-9](?:[A-Za-z0-9\-]{1,13}[A-Za-z0-9]))[】\]\)）\s]*(?:取件|取货|提货|领取)""")
+    private val phoneLikeRe = Regex("""^1[3-9]\d{9}$""")
+    private val longDigitsRe = Regex("""^\d{10,}$""")
 
-    /** 从文本中解析取件码；无则 null */
+    /** 从文本中解析取件码；无则 null（避免误匹配“取件码问题”或手机号/长单号） */
     fun pickupCodeFrom(text: String?): String? {
         if (text.isNullOrBlank()) return null
-        val m = pickupRe.find(text) ?: return null
-        return m.groupValues[2]
+        fun valid(code: String): Boolean =
+            code.length >= 2 && code.any { it.isDigit() } && !phoneLikeRe.matches(code) && !longDigitsRe.matches(code)
+        for (m in pickupRe.findAll(text)) {
+            val code = m.groupValues[1]
+            if (valid(code)) return code
+        }
+        for (m in pingPickupRe.findAll(text)) {
+            val code = m.groupValues[1]
+            if (valid(code)) return code
+        }
+        return null
     }
 
     /** 合并多段文本解析取件码（轨迹全文场景） */
@@ -65,9 +76,7 @@ object GoodsPresentation {
             } else {
                 rawName
             }
-            val map = Store.jdGoods(context).toMutableMap()
-            map[mailNo] = (map[mailNo] ?: JdGoods(name = rawName)).copy(shortName = short)
-            Store.saveJdGoods(context, map)
+            Store.saveGoodsShortName(context, mailNo, rawName, short)
             short
         }
 
@@ -79,23 +88,20 @@ object GoodsPresentation {
     ): Map<String, String> {
         if (names.isEmpty()) return emptyMap()
         if (Store.aiKey(context).isBlank()) {
-            return names.mapValues { ruleShorten(it.value) }
+            return names.mapValues { ruleShorten(it.value) }.also { onChunk?.invoke(it) }
         }
         val result = HashMap<String, String>()
         val entries = names.entries.toList()
         for (chunk in entries.chunked(8)) {
             try {
-                val joined = chunk.joinToString("\n") { "${it.key} ||| ${it.value}" }
+                val joined = chunk.mapIndexed { i, entry -> "${i + 1} ||| ${entry.value}" }.joinToString("\n")
                 val question = "把下面的商品名改写成简短的\"厂商/品牌+型号+产品名\"（去颜色/冗词/【】备注，保留型号如 MM3A、IN9），" +
                     "每一条不超过 $MAX_NAME_LEN 个汉字，保持可辨识度。只输出 JSON 对象，键为行号，值为短名：\n$joined"
                 val raw = AiClient.ask(context, emptyList(), question)
-                Log.i(TAG, "batchShorten ai raw: ${raw.take(120)}")
                 val json = raw.substringAfter('{', raw).substringBeforeLast('}', raw).let { "{$it}" }
                 val root = JSONObject(json)
                 chunk.forEachIndexed { i, e ->
-                    val v = root.optString((i + 1).toString()).ifBlank {
-                        root.optString(e.key).ifBlank { ruleShorten(e.value) }
-                    }
+                    val v = root.optString((i + 1).toString()).ifBlank { ruleShorten(e.value) }
                     result[e.key] = v.trim().take(MAX_NAME_LEN + 4)
                 }
             } catch (ex: Throwable) {

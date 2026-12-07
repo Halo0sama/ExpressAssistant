@@ -3,11 +3,10 @@ package com.halo.expressassistant
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.TrackingSnapshot
+import com.halo.expressassistant.data.isInTransit
 import com.halo.expressassistant.ui.SyncEngine
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.Dispatchers
 
 /**
  * 全渠道后台轮询（规则版）：
@@ -21,44 +20,27 @@ class TrackingWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val ctx = applicationContext
         val interval = Store.pollIntervalMin(ctx)
         if (interval <= 0) return Result.success()
-        val tracked = Store.items(ctx).filter { it.tracked && isTransport(it) }
+        val tracked = Store.items(ctx).filter { it.tracked && isInTransit(it) }
         if (tracked.isEmpty()) return Result.success()
         val platforms = tracked.map { it.source }.filter { it.isNotBlank() }.toSet()
         return try {
             // 只同步在途跟踪件所属平台；京东/淘宝/拼多多 用 WebView 抓取（无窗口环境容错），小米走 API
             val skip = Store.CHANNELS.filter { it !in platforms }.toSet()
-            SyncEngine.sync(ctx, skip)
-            val items = Store.items(ctx)
-            val updated = items.map { item ->
-                if (!item.tracked) {
-                    item
-                } else if (item.notifiedText.isBlank() && item.notifiedTime.isBlank()) {
-                    item.copy(notifiedText = item.latestText, notifiedTime = item.latestTime)
-                } else if (item.latestTime.isNotEmpty() && item.latestTime > item.notifiedTime) {
-                    TrackingNotifier.notify(ctx, item)
-                    item.copy(notifiedText = item.latestText, notifiedTime = item.latestTime)
-                } else {
-                    item
+            SyncEngine.sync(App.topActivity ?: ctx, skip)
+            val items = Store.items(ctx).filter { it.tracked }
+            for (item in items) {
+                val first = item.notifiedText.isBlank() && item.notifiedTime.isBlank()
+                val newer = item.latestTime.isNotEmpty() && TrackingSnapshot.isNewerTime(item.latestTime, item.notifiedTime)
+                if (first || newer) {
+                    if (!first) TrackingNotifier.notify(ctx, item)
+                    Store.updateItem(ctx, item.mailNo) { cur ->
+                        cur.copy(notifiedText = cur.latestText, notifiedTime = cur.latestTime)
+                    }
                 }
             }
-            Store.saveItems(ctx, updated)
             Result.success()
         } catch (e: Throwable) {
             Result.retry()
-        }
-    }
-
-    /** 在途判定（与首页一致）：完成/异常之外的都算在途轮询范围 */
-    private fun isTransport(item: ExpressItem): Boolean {
-        when (item.partitionOverride) {
-            "delivering", "shipped", "notshipped" -> return true
-            "done", "abnormal" -> return false
-        }
-        return when {
-            item.state == 3 -> false
-            item.state == 4 -> false
-            item.stateNum in setOf(106, 107, 108, 109, 110, 111) -> false
-            else -> true
         }
     }
 }

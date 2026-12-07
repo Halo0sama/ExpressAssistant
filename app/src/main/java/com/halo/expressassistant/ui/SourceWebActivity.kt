@@ -231,13 +231,13 @@ class SourceWebActivity : AppCompatActivity() {
             error: android.webkit.WebResourceError
         ) {
             // 半失效的残留 Cookie 会让登录页陷入重定向循环：清干净后直载标准登录页（带返回地址）
-            if (source == "jd" &&
+            if (request.isForMainFrame && source == "jd" && !sawLogin &&
                 (error.errorCode == -15 || // ERROR_TOO_MANY_REDIRECTS
                     error.description?.toString()?.contains("TOO_MANY_REDIRECTS") == true)
             ) {
-                val cm = if (source == "pdd") PddWeb.cookieManager(web) else CookieManager.getInstance()
-                cm.removeAllCookies(null)
-                cm.flush()
+                sawLogin = true
+                OrderLoginBrowser.clearCookies(CookieManager.getInstance(), ".jd.com", domainsFor(source),
+                    listOf("pt_key", "pt_pin"))
                 val ret = java.net.URLEncoder.encode("https://trade.m.jd.com/orderlist_jdm.shtml", "UTF-8")
                 view.loadUrl("https://plogin.m.jd.com/login/login?appid=300&returnurl=$ret")
             }

@@ -13,7 +13,9 @@ import com.halo.expressassistant.data.DetailPoint
 import com.halo.expressassistant.data.ExpressDetail
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.TrackingSnapshot
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONTokener
 import kotlin.coroutines.resume
 
 /**
@@ -23,7 +25,7 @@ import kotlin.coroutines.resume
 object JdTrackFetcher {
 
     private const val TAG = "JdTrackFetcher"
-    private val handler = Handler(Looper.getMainLooper())
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
 
     suspend fun fetch(act: Activity, item: ExpressItem): ExpressDetail =
         fetchWith(act, item, Store.jdCookies(act))
@@ -105,9 +107,9 @@ object JdTrackFetcher {
                 if (url.contains("deal_wuliu")) {
                     handler.postDelayed({
                         view.evaluateJavascript(
-                            "(function(){var t=document.body?document.body.innerText:'';return JSON.stringify(t.slice(0,20000));})()"
+                            "(function(){return document.body?document.body.innerText.slice(0,20000):'';})()"
                         ) { value ->
-                            val detail = parseDetail(value, item)
+                            val detail = parseDetail(value.orEmpty(), item)
                             Log.i(TAG, "scraped points=${detail.data.size}")
                             finish(detail, null)
                         }
@@ -130,26 +132,38 @@ object JdTrackFetcher {
         }, 20000)
     }
 
-    private fun parseDetail(raw: String, item: ExpressItem): ExpressDetail {
+    internal fun decodeJsString(raw: String): String {
         var text = raw.trim()
-        if (text.startsWith("\"") && text.endsWith("\"")) {
-            text = text.substring(1, text.length - 1).replace("\\n", "\n")
+        // evaluateJavascript JSON-encodes its result; older callers also ran JSON.stringify.
+        repeat(2) {
+            if (text.startsWith("\"") && text.endsWith("\"")) {
+                val decoded = runCatching { JSONTokener(text).nextValue() as? String }.getOrNull()
+                if (decoded != null) text = decoded else return@repeat
+            }
         }
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    }
+
+    internal fun parseDetail(raw: String, item: ExpressItem): ExpressDetail {
+        val text = decodeJsString(raw)
         val points = ArrayList<DetailPoint>()
         val timeRe = Regex("""^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)""")
-        val noise = setOf("订单跟踪", "联系客服", "复制", "展开详细信息", "仓库", "签", "派", "等待收货", "已发货")
+        val noise = setOf(
+            "订单跟踪", "联系客服", "复制", "展开详细信息", "仓库", "签", "派", "运", "揽",
+            "等待收货", "已发货", "已签收", "配送站", "打赏Ta", "打赏TA", "运输中", "已下单", "已出库"
+        )
         val skipRe = Regex("""(订单编号|运单号|国内承运人|联系电话|^\d+件$|¥|评论|已售)""")
-        val kw = listOf("快件", "包裹", "派件", "揽收", "签收", "发往", "到达", "转运", "投递", "取件", "出库", "配送", "妥投", "物流", "运输")
-        fun looksLikeDesc(l: String) = l.contains("【") || kw.any { l.contains(it) }
+        val kw = listOf("快件", "包裹", "派件", "揽收", "签收", "发往", "到达", "转运", "投递", "取件", "出库", "配送", "妥投", "物流", "运输", "订单", "预计")
+        fun looksLikeDesc(l: String) = (l.contains("【") || l.contains("[") || kw.any { l.contains(it) }) && l.length >= 4
         var pending: StringBuilder? = null
         for (line in text.split("\n")) {
-            val l = line.trim()
+            val l = line.trim().trimEnd('\\').trim()
             if (l.isEmpty()) continue
             val m = timeRe.find(l)
             if (m != null && l.length <= 25) {
                 // 时间行：提交上一条 desc
                 val t = m.groupValues[1]
-                val d = pending?.toString()?.trim().orEmpty()
+                val d = pending?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
                 if (d.isNotBlank() && d.length >= 4) {
                     points.add(DetailPoint(context = d, time = t, formattedTime = t))
                 }
@@ -163,13 +177,14 @@ object JdTrackFetcher {
                 pending.append(" ").append(l)
             }
         }
+        val eta = TrackingSnapshot.eta(points).ifBlank { item.eta }
         return ExpressDetail(
             mailNo = item.mailNo,
             companyName = item.companyName,
             state = item.state,
             isReceived = item.state == 3,
             data = points,
-            eta = item.eta
+            eta = eta
         )
     }
 }

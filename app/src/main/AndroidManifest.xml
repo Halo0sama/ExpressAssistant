@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <queries>
+        <package android:name="com.halo.skylark" />
         <package android:name="com.miui.personalassistant" />
         <package android:name="com.xiaomi.account" />
     </queries>
@@ -24,6 +25,16 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.ExpressAssistant">
+
+        <activity android:name="com.halo.skylark.sdk.LinkActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="com.halo.skylark.CONNECT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <receiver android:name="com.halo.skylark.sdk.HubWakeReceiver" android:exported="true">
+            <intent-filter><action android:name="com.halo.skylark.WAKE" /></intent-filter>
+        </receiver>
 
         <!-- com.miui.system 只有小米 ROM 有，required=false 才能让其他品牌安装；
              小米专属功能（miui.os.Build / CoderUtils 签名）全部走反射并有降级兜底 -->

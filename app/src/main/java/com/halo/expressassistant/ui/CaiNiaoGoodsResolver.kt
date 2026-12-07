@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.halo.expressassistant.data.JdGoods
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.api.PlatformSessionExpired
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -27,16 +29,12 @@ object CaiNiaoGoodsResolver {
     private const val UA =
         "Mozilla/5.0 (Linux; Android 12; M2102K1C) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Mobile Safari/537.36 EdgA/105.0.1343.48"
 
-    private val client = OkHttpClient.Builder().build()
+    private val client = OkHttpClient.Builder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
 
-    suspend fun resolve(context: Context, mailNo: String): JdGoods? =
-        resolveWith(Store.tbCookies(context), mailNo)
+    internal data class GoodsResult(val goods: JdGoods?, val buyerAccess: Boolean?)
 
-    /** 多源绑定：按指定淘宝账号凭证解析商品 */
-    suspend fun resolveWith(cookies: String, mailNo: String): JdGoods? = withContext(Dispatchers.IO) {
-        val result = queryResultWith(cookies, mailNo) ?: return@withContext null
-        parseGoodsFromResult(result)
-    }
+    internal suspend fun fetchGoods(cookies: String, mailNo: String): GoodsResult? =
+        queryResultWith(cookies, mailNo, reportAuthFailure = true)?.let(::parseGoodsFromResult)
 
     /** 轨迹（供详情页时间线使用）——旧接口 */
     suspend fun fetchTraces(context: Context, mailNo: String): List<com.halo.expressassistant.data.DetailPoint>? =
@@ -66,27 +64,25 @@ object CaiNiaoGoodsResolver {
             }
         }
 
-    /** 查询并返回 result[0]（goods 与轨迹共用一次请求）——旧接口 */
-    suspend fun queryResult(context: Context, mailNo: String): JSONObject? =
-        queryResultWith(Store.tbCookies(context), mailNo)
-
-    /** 多源绑定：指定淘宝账号凭证 */
-    suspend fun queryResultWith(tbCookies: String, mailNo: String): JSONObject? = withContext(Dispatchers.IO) {
+    private suspend fun queryResultWith(
+        tbCookies: String,
+        mailNo: String,
+        reportAuthFailure: Boolean = false
+    ): JSONObject? = withContext(Dispatchers.IO) {
         if (tbCookies.isBlank()) return@withContext null
         try {
             // 1) 刷新 mtop token（从 Set-Cookie 拿新的 _m_h5_tk，手动管理 Cookie，避免 CookieJar 合并出双值）
-            var cookiesToSend = tbCookies
+            val jar = com.halo.expressassistant.data.PddSession.cookies(tbCookies).toMutableMap()
             runCatching {
                 val (_, setCookies) = call("${BASE}?appKey=$APPKEY", tbCookies)
-                val newTk = Regex("_m_h5_tk=([^;]+)").find(setCookies)?.groupValues?.get(1)
-                val newEnc = Regex("_m_h5_tk_enc=([^;]+)").find(setCookies)?.groupValues?.get(1)
-                if (!newTk.isNullOrBlank()) {
-                    cookiesToSend = cookiesToSend.replace(Regex("_m_h5_tk=[^;]*"), "_m_h5_tk=$newTk")
-                }
-                if (!newEnc.isNullOrBlank()) {
-                    cookiesToSend = cookiesToSend.replace(Regex("_m_h5_tk_enc=[^;]*"), "_m_h5_tk_enc=$newEnc")
+                for (header in setCookies.lineSequence()) {
+                    val tokenCookie = header.substringBefore(';').split('=', limit = 2)
+                    if (tokenCookie.size == 2 && tokenCookie[0] in setOf("_m_h5_tk", "_m_h5_tk_enc") && tokenCookie[1].isNotBlank()) {
+                        jar[tokenCookie[0]] = tokenCookie[1]
+                    }
                 }
             }
+            val cookiesToSend = jar.entries.joinToString("; ") { "${it.key}=${it.value}" }
             val token = Regex("_m_h5_tk=([^;]+)").find(cookiesToSend)
                 ?.groupValues?.get(1)?.substringBefore("_")
             if (token.isNullOrBlank()) {
@@ -119,39 +115,58 @@ object CaiNiaoGoodsResolver {
             val url = BASE + "?jsv=2.3.18&appKey=$APPKEY&t=$t&sign=$sign" +
                     "&type=originaljson&data=" + URLEncoder.encode(dataRaw, "UTF-8")
             val (body, _) = call(url, cookiesToSend)
-            Log.i(TAG, "resp len=${body.length}")
-            try {
-                val root = JSONObject(body)
-                val result = root.getJSONObject("data").getJSONArray("result")
-                if (result.length() == 0) null else result.getJSONObject(0)
-            } catch (e: Throwable) {
-                Log.w(TAG, "queryResult parse fail: $e")
-                null
-            }
-        } catch (e: Throwable) {
-            Log.w(TAG, "queryResult fail: $e")
-            null
+            selectParcel(JSONObject(body), mailNo)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PlatformSessionExpired) {
+            if (reportAuthFailure) throw e else null
+        } catch (e: Exception) {
+            Log.w(TAG, "菜鸟查询失败（${e.javaClass.simpleName}）")
+            if (reportAuthFailure) throw e else null
         }
     }
 
-    private fun parseGoodsFromResult(r0: JSONObject): JdGoods? {
-        return try {
-            val items = r0.optJSONArray("packageItems") ?: return null
-            if (items.length() == 0) return null
-            val it = items.getJSONObject(0)
-            val name = it.optString("goodsName")
-            val pic = it.optString("itemPic").ifBlank { it.optString("allPicUrl") }
-            val qty = it.optInt("goodsQuantity", -1)
-            if (name.isBlank() && pic.isBlank()) null
-            else JdGoods(
-                name = name,
-                imageUrl = pic,
-                count = if (qty > 0) "x$qty" else ""
-            )
-        } catch (e: Throwable) {
-            Log.w(TAG, "parseGoodsFromResult fail: $e")
-            null
+    internal fun selectParcel(root: JSONObject, mailNo: String): JSONObject? {
+        val codes = root.optJSONArray("ret")
+        if (codes != null) {
+            val resultCodes = (0 until codes.length()).map { codes.optString(it).substringBefore("::") }
+            if (resultCodes.any { it in setOf("FAIL_SYS_SESSION_EXPIRED", "FAIL_SYS_USER_NOT_LOGIN", "FAIL_SYS_LOGIN_REQUIRED") }) {
+                throw PlatformSessionExpired()
+            }
+            check("SUCCESS" in resultCodes) { "菜鸟暂时无法读取包裹" }
         }
+        val parcels = root.optJSONObject("data")?.optJSONArray("result") ?: return null
+        return (0 until parcels.length()).asSequence().mapNotNull(parcels::optJSONObject)
+            .filter { it.optString("mailNo").trim().equals(mailNo.trim(), ignoreCase = true) }
+            .maxByOrNull { candidate ->
+                val result = parseGoodsFromResult(candidate)
+                when {
+                    result.goods != null -> 2
+                    result.buyerAccess == true -> 1
+                    else -> 0
+                }
+            }
+    }
+
+    internal fun parseGoodsFromResult(parcel: JSONObject): GoodsResult {
+        val access = parcel.optJSONObject("extPackageAttr")?.opt("isBuyer")
+            ?.toString()?.lowercase()?.toBooleanStrictOrNull()
+        if (access == false) return GoodsResult(null, false)
+        val items = parcel.optJSONArray("packageItems") ?: return GoodsResult(null, access)
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val name = (item.opt("goodsName") as? String)?.trim().orEmpty()
+            if (name.isBlank()) continue
+            val image = sequenceOf("itemPic", "allPicUrl").mapNotNull { item.opt(it) as? String }
+                .firstOrNull(String::isNotBlank).orEmpty()
+            val qty = item.optInt("goodsQuantity", -1)
+            return GoodsResult(
+                JdGoods(name = name, imageUrl = if (image.startsWith("//")) "https:$image" else image,
+                    count = if (qty > 0) "x$qty" else ""),
+                access
+            )
+        }
+        return GoodsResult(null, access)
     }
 
     private fun call(url: String, cookies: String): Pair<String, String> {
@@ -165,6 +180,8 @@ object CaiNiaoGoodsResolver {
             .header("Cookie", cookies)
             .build()
         client.newCall(request).execute().use { resp ->
+            if (resp.code == 401) throw PlatformSessionExpired()
+            check(resp.isSuccessful) { "菜鸟请求失败（HTTP ${resp.code}）" }
             val body = resp.body?.string().orEmpty()
             val setCookies = resp.headers("Set-Cookie").joinToString("\n")
             return body to setCookies

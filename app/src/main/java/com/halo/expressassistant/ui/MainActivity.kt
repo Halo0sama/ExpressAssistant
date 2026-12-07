@@ -1,5 +1,6 @@
 package com.halo.expressassistant.ui
 
+import com.halo.expressassistant.data.arrivalText
 import android.Manifest
 import android.app.Dialog
 import android.content.Intent
@@ -21,8 +22,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import coil.load
-import coil.transform.CircleCropTransformation
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.card.MaterialCardView
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -34,17 +33,22 @@ import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.textfield.TextInputLayout
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import com.halo.expressassistant.R
 import com.halo.expressassistant.TrackingNotifier
 import com.halo.expressassistant.ai.AiClient
 import com.halo.expressassistant.api.KuaiDi100
 import com.halo.expressassistant.api.XiaomiApi
 import com.halo.expressassistant.api.XiaomiSync
 import com.halo.expressassistant.ai.Markdown
+import com.halo.expressassistant.ai.TransportPrediction
+import com.halo.expressassistant.ai.PredictionFailure
+import com.halo.expressassistant.data.TrackingSnapshot
 import com.halo.expressassistant.data.ExpressDetail
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.PendingReport
 import com.halo.expressassistant.data.Store
 import com.halo.expressassistant.data.displayProgress
+import com.halo.expressassistant.data.isInTransit
 import com.halo.expressassistant.data.sectionKeyOf
 import com.halo.expressassistant.databinding.ActivityMainBinding
 import kotlinx.coroutines.coroutineScope
@@ -53,6 +57,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.CoroutineScope
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -199,10 +207,14 @@ class MainActivity : AppCompatActivity() {
         // 打开 App 即刷新小组件：兜底 HyperOS 冻结导致的周期刷新失效
         com.halo.expressassistant.widget.ExpressWidgetProvider.updateAll(this)
         // 后台静默补抓物流轨迹（10 分钟限流）
-        PddTraceBackfill.backfill(this, CoroutineScope(Dispatchers.Main))
+        PddTraceBackfill.backfill(this, lifecycleScope)
+        refreshGoods()
         // 打开 App 即开始 AI 进度预计算（5 分钟限流；同步后 refreshAllDetails 也会触发）
-        if (Store.hasAnyAccount(this) && System.currentTimeMillis() - lastPrecomputeAt > 5 * 60_000) {
-            CoroutineScope(Dispatchers.Main).launch { runCatching { refreshAllDetails() } }
+        val predictionPending = Store.aiKey(this).isNotBlank() && Store.items(this).any {
+            TransportPrediction.needsRefresh(it, Store.addressForItem(this, it))
+        }
+        if (Store.hasAnyAccount(this) && (predictionPending || System.currentTimeMillis() - lastPrecomputeAt > 5 * 60_000)) {
+            lifecycleScope.launch { refreshAllDetails() }
         }
     }
 
@@ -218,25 +230,12 @@ class MainActivity : AppCompatActivity() {
         adapter.submit(Store.items(this))
     }
 
-    /** 在途判定（与适配器 bucket 一致）：0/1/2/5 归在途，3 完成、4/108-111 异常 */
-    private fun isTransportItem(item: ExpressItem): Boolean {
-        when (item.partitionOverride) {
-            "delivering", "shipped", "notshipped" -> return true
-            "done", "abnormal" -> return false
-        }
-        return when {
-            item.state == 3 -> false
-            item.state == 4 -> false
-            item.stateNum in setOf(106, 107, 108, 109, 110, 111) -> false
-            else -> true
-        }
-    }
+    /** 在途判定（与全局 sectionKeyOf 一致，含 106 待取件） */
+    private fun isTransportItem(item: ExpressItem): Boolean = isInTransit(item)
 
-    private fun arrivalDateOf(item: ExpressItem): Pair<Int, Int>? {
-        val eta = item.eta.ifBlank { item.aiEta }
-        if (eta.isBlank()) return null
-        val m = Regex("(\\d{1,2})月(\\d{1,2})日").find(eta) ?: return null
-        return m.groupValues[1].toInt() to m.groupValues[2].toInt()
+    private fun arrivalDateOf(item: ExpressItem): Triple<Int, Int, Int>? {
+        val date = com.halo.expressassistant.data.DeliveryEta.selected(item)?.date ?: return null
+        return Triple(date.year, date.monthValue, date.dayOfMonth)
     }
 
     private fun showCalendarSheet() {
@@ -254,7 +253,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 0, 0, dp(6))
             }
         )
-        val arrivalsByDate = HashMap<Pair<Int, Int>, MutableList<ExpressItem>>()
+        val arrivalsByDate = HashMap<Triple<Int, Int, Int>, MutableList<ExpressItem>>()
         for (item in items) {
             arrivalDateOf(item)?.let { d ->
                 arrivalsByDate.getOrPut(d) { mutableListOf() }.add(item)
@@ -322,7 +321,7 @@ class MainActivity : AppCompatActivity() {
                     row.addView(TextView(this@MainActivity), LinearLayout.LayoutParams(0, dp(46), 1f))
                 } else {
                     val d = day++
-                    val arrivals = arrivalsByDate[(month + 1) to d] ?: emptyList()
+                    val arrivals = arrivalsByDate[Triple(year, month + 1, d)] ?: emptyList()
                     val isToday = year == now.get(Calendar.YEAR) &&
                         month == now.get(Calendar.MONTH) &&
                         d == now.get(Calendar.DAY_OF_MONTH)
@@ -440,7 +439,7 @@ class MainActivity : AppCompatActivity() {
             )
             row.addView(
                 TextView(this).apply {
-                    text = "${item.mailNo} · 预计 ${item.eta.ifBlank { item.aiEta }}"
+                    text = "${item.mailNo} · 预计 ${item.arrivalText()}"
                     textSize = 13f
                     setTextColor(onSurfaceVariant())
                 }
@@ -451,99 +450,81 @@ class MainActivity : AppCompatActivity() {
         sheet.show()
     }
 
-    private fun syncAll(onDone: (() -> Unit)? = null) {
+    private var syncJob: Job? = null
+    private var syncStartedAt = 0L
+
+    private fun syncAll(showFeedback: Boolean = true, onDone: (() -> Unit)? = null) {
+        if (syncJob?.isActive == true) {
+            binding.swipeRefresh.isRefreshing = false
+            if (showFeedback) android.widget.Toast.makeText(this, "正在同步平台", android.widget.Toast.LENGTH_SHORT).show()
+            if (onDone != null) lifecycleScope.launch { syncJob?.join(); onDone() }
+            return
+        }
+        val skip = intent.getStringExtra("skip_channels").orEmpty().split(',')
+            .map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        syncStartedAt = android.os.SystemClock.elapsedRealtime()
         Store.setLastAutoSync(this, System.currentTimeMillis())
-        // 调试用：intent extra "skip_channels"（逗号分隔 xiaomi/jd/taobao）模拟未登录组合
-        val skip = intent.getStringExtra("skip_channels")
-            ?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }?.toSet() ?: emptySet()
-        CoroutineScope(Dispatchers.Main).launch {
-            var spinnerStopped = false
-            fun stopSpinnerIfNeeded() {
-                if (!spinnerStopped) {
-                    spinnerStopped = true
+        syncJob = lifecycleScope.launch {
+            val hideSpinner = launch {
+                delay(6_000)
+                if (binding.swipeRefresh.isRefreshing) {
                     binding.swipeRefresh.isRefreshing = false
+                    android.widget.Toast.makeText(this@MainActivity, "平台仍在后台同步", android.widget.Toast.LENGTH_SHORT).show()
                 }
-            }
-            // 硬上限：转圈最多 20s，之后无论如何先停圈（同步继续后台跑完）——
-            // 兜底一切慢/坏场景（PDD 登录验证挂起、渠道全超时），「转圈不停」不再可能
-            val spinnerCap = launch {
-                kotlinx.coroutines.delay(20_000)
-                stopSpinnerIfNeeded()
             }
             try {
-                // 流式：拼多多每增量一批新单 → 立刻入库+刷新（总件数实时上涨）；
-                // 首批到达即停止下拉转圈（在途/完成第一页4件/异常第一页4件已可显示）
-                // 已移除单号快照：流式增量入库同样跳过，防「移除后下次刷新复活」
-                val hiddenNos = Store.xiaomiHidden(this@MainActivity).mapTo(HashSet()) { it.mailNo }
-                val report = SyncEngine.sync(this@MainActivity, skip, onPddProgress = { batch, goods ->
-                    if (batch.isNotEmpty()) {
-                        // 在途优先：批次中「在途」立即入库+显示；完成/异常等本轮抓取 finish
-                        // （syncInternal 收尾统一保存），实现「在途优先、完成/异常后台跑」
-                        val transportBatch = batch.filter { isTransportItem(it) }
-                        if (transportBatch.isNotEmpty()) {
-                            stopSpinnerIfNeeded()
-                            // 商品图流式入库（保留已优化 shortName）——完成/异常的图在收尾统一落库
-                            if (goods.isNotEmpty()) {
-                                val merged = Store.jdGoods(this@MainActivity).toMutableMap()
-                                goods.forEach { (k, v) ->
-                                    val old = merged[k]
-                                    merged[k] = if (old != null && old.shortName.isNotBlank()) v.copy(shortName = old.shortName) else v
-                                }
-                                Store.saveJdGoods(this@MainActivity, merged)
-                            }
-                            val current = Store.items(this@MainActivity).toMutableList()
-                            val known = current.map { it.mailNo }.toSet()
-                            val add = transportBatch.filter { it.mailNo !in known && it.source == "pdd" && it.mailNo !in hiddenNos }
-                            if (add.isNotEmpty()) {
-                                current.addAll(add)
-                                Store.saveItems(this@MainActivity, current)
-                                reload()
-                            }
-                        } else {
-                            // 完成/异常批：打断语义——本轮在途未收尾则暂不显示（收尾后统一入库并刷新）
-                            stopSpinnerIfNeeded()
-                        }
+                val report = SyncEngine.sync(this@MainActivity, skip, onChannelDone = { status ->
+                    reload()
+                    if (status.count > 0 && status.error == null) binding.swipeRefresh.isRefreshing = false
+                })
+                if (showFeedback) {
+                    val count = Store.items(this@MainActivity).count(::isTransportItem)
+                    val errors = report.statuses.filter { it.error != null }.joinToString("；") { status ->
+                        "${platformName(status.channel)}：${status.error}"
                     }
-                }, onFastChannelsDone = { stopSpinnerIfNeeded() })
-                // 在途列表此刻已全量落库 → 立即停圈；详情刷新/轨迹补抓/短名优化继续后台跑，
-                // 不再拖着转圈等它们（反馈：转圈要到「所有包裹包括已完成」刷完才停）
-                spinnerCap.cancel()
-                stopSpinnerIfNeeded()
-                // 下拉刷新只报告「在途包裹」刷新状态；完成/异常后台静默加载，不提示。
-                // 预计算（含 AI 进度）不 await：后台自己跑，每件算完即落库刷组件，不拖「已更新」提示
-                launch { runCatching { refreshAllDetails() } }
-                val transportCount = Store.items(this@MainActivity).count { isTransportItem(it) }
-                val pddError = report.statuses.firstOrNull { it.channel == "pdd" }?.error
-                android.widget.Toast.makeText(
-                    this@MainActivity,
-                    pddError?.let { "在途包裹：$transportCount 件；拼多多：$it" }
-                        ?: "在途包裹已更新：$transportCount 件",
-                    if (pddError != null) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
-                ).show()
-                reload()
-                // 同步完成后强制立刻补抓（回填已抓缓存到卡片 + 补抓过期单），防轨迹外显被同步覆盖丢失
-                PddTraceBackfill.backfill(this@MainActivity, this, force = true)
-                // 后台优化卡片短名：每小批 AI 结果出来就落库+立即刷新（渐进式外显，不等整批）
-                CoroutineScope(Dispatchers.Main).launch {
-                    SyncEngine.optimizeShortNames(this@MainActivity) { reload() }
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - syncStartedAt
+                    Log.i("SyncEngine", "foreground sync completed in ${elapsed}ms")
+                    val message = if (errors.isBlank()) "在途包裹已更新：$count 件" else "在途包裹 $count 件；$errors"
+                    android.widget.Toast.makeText(this@MainActivity, message, android.widget.Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Throwable) {
-                android.widget.Toast.makeText(this@MainActivity, e.message ?: "同步失败", android.widget.Toast.LENGTH_LONG).show()
+                lifecycleScope.launch { refreshAllDetails() }
+                lifecycleScope.launch { PddTraceBackfill.backfill(this@MainActivity, this, force = showFeedback) }
+                refreshGoods(shorten = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (showFeedback) android.widget.Toast.makeText(this@MainActivity, e.message ?: "同步失败", android.widget.Toast.LENGTH_LONG).show()
             } finally {
-                spinnerCap.cancel()
+                hideSpinner.cancel()
                 binding.swipeRefresh.isRefreshing = false
                 onDone?.invoke()
             }
         }
     }
 
+    private fun refreshGoods(shorten: Boolean = false) {
+        lifecycleScope.launch {
+            OrderGoodsLookup.backfill(this@MainActivity, Store.items(this@MainActivity).filter(::isInTransit)) {
+                reload()
+            }
+            if (shorten) SyncEngine.optimizeShortNames(this@MainActivity) { reload() }
+        }
+    }
+
+    private fun platformName(channel: String) = when (channel) {
+        Store.CH_XIAOMI -> "小米"
+        Store.CH_JD -> "京东"
+        Store.CH_TAOBAO -> "淘宝"
+        Store.CH_PDD -> "拼多多"
+        else -> channel
+    }
+
     private val precomputeMutex = Mutex()
-    private val saveMutex = Mutex()
     @Volatile private var precomputeRunning = false
     @Volatile private var lastPrecomputeAt = 0L
 
     /**
-     * 打开 App / 同步后的预计算：只拉在途件的详情（完成的不再花时间），4 路并行；
+     * 打开 App / 同步后的预计算：在途件按来源取详情或复用缓存，4 路并行；
      * 每件详情到手且进度过期（无值或轨迹有更新）就立刻调 AI 算进度并行落库——
      * 用户点开卡片时进度已经在库里，不再等 2~5s 的 AI 往返。
      */
@@ -552,65 +533,58 @@ class MainActivity : AppCompatActivity() {
         try {
             precomputeRunning = true
             lastPrecomputeAt = System.currentTimeMillis()
-            val all = Store.items(this@MainActivity).toMutableList()
-            val targets = all.withIndex().filter { (_, it) ->
-                it.source != "jd" && it.source != "taobao" && it.source != "pdd" &&
-                    it.state != 3 && it.stateNum !in 108..111
-            }
+            val targets = Store.items(this@MainActivity).filter { isInTransit(it) }
             if (targets.isEmpty()) return 0
             val sem = Semaphore(4)
             var updated = 0
             val aiKey = Store.aiKey(this@MainActivity)
             coroutineScope {
-                for ((i, item) in targets) {
+                for (item in targets) {
                     launch {
                         sem.withPermit {
                             var current = item
-                            var trajectory = current.latestText
-                            try {
-                                val account = Store.accountForItem(this@MainActivity, current)
-                                val cred = account?.let { Store.parseXiaomiCred(it.payload) }
-                                    ?: Store.xiaomiCred(this@MainActivity)
-                                val detail = com.halo.expressassistant.api.XiaomiDetail.fetchWith(
-                                    this@MainActivity, current, cred
-                                )
-                                trajectory = detail.data.joinToString("\n") { "${it.time} ${it.context}" }
-                                if (applyDetail(current, detail)) updated++
-                                current = Store.items(this@MainActivity).firstOrNull { it.mailNo == item.mailNo } ?: current
-                            } catch (e: Throwable) {
-                                if (Store.kd100Fallback(this@MainActivity)) {
-                                    try {
-                                        val detail = KuaiDi100.fetchDetail(this@MainActivity, current)
-                                        trajectory = detail.data.joinToString("\n") { "${it.time} ${it.context}" }
-                                        if (applyDetail(current, detail)) updated++
-                                        current = Store.items(this@MainActivity).firstOrNull { it.mailNo == item.mailNo } ?: current
-                                    } catch (ignored: Throwable) {
+                            var trajectory = AiClient.cachedTrajectory(this@MainActivity, current)
+                            val xiaomiAccount = Store.accountForItem(this@MainActivity, current)
+                            if (current.source == "xiaomi" && xiaomiAccount?.sessionExpired != true) {
+                                try {
+                                    val account = Store.accountForItem(this@MainActivity, current)
+                                    val cred = account?.let { Store.parseXiaomiCred(it.payload) }
+                                        ?: Store.xiaomiCred(this@MainActivity)
+                                    val detail = com.halo.expressassistant.api.XiaomiDetail.fetchWith(
+                                        this@MainActivity, current, cred
+                                    )
+                                    trajectory = AiClient.formatTrajectory(detail.data).ifBlank { trajectory }
+                                    if (applyDetail(current, detail)) updated++
+                                    current = Store.items(this@MainActivity).firstOrNull { it.mailNo == item.mailNo } ?: current
+                                } catch (e: Throwable) {
+                                    if (Store.kd100Fallback(this@MainActivity)) {
+                                        try {
+                                            val detail = KuaiDi100.fetchDetail(this@MainActivity, current)
+                                            trajectory = AiClient.formatTrajectory(detail.data).ifBlank { trajectory }
+                                            if (applyDetail(current, detail)) updated++
+                                            current = Store.items(this@MainActivity).firstOrNull { it.mailNo == item.mailNo } ?: current
+                                        } catch (ignored: Throwable) {
+                                        }
                                     }
                                 }
                             }
-                            // AI 进度预计算：已完成/异常不算；进度无值或轨迹已更新才算
-                            val needAi = aiKey.isNotBlank() && current.state != 3 && current.stateNum !in 108..111 &&
-                                (current.aiProgress < 0 || current.aiProgressAt != current.latestTime)
+                            val address = Store.addressForItem(this@MainActivity, current)
+                            val needAi = aiKey.isNotBlank() && TransportPrediction.needsRefresh(current, address)
                             if (needAi && trajectory.isNotBlank()) {
                                 try {
-                                    val (progress, eta) = AiClient.computeProgress(
+                                    val prediction = AiClient.computeProgress(
                                         this@MainActivity, current, trajectory,
-                                        Store.addressForItem(this@MainActivity, current)
+                                        address
                                     )
-                                    if (progress >= 0) {
-                                        saveMutex.lock()
-                                        try {
-                                            val items2 = Store.items(this@MainActivity).map {
-                                                if (it.mailNo == current.mailNo) {
-                                                    it.copy(aiProgress = progress, aiEta = eta, aiProgressAt = it.latestTime)
-                                                } else it
-                                            }
-                                            Store.saveItems(this@MainActivity, items2)
-                                        } finally {
-                                            saveMutex.unlock()
+                                    if (prediction.valid) {
+                                        Store.updateItem(this@MainActivity, current.mailNo) {
+                                            prediction.applyTo(it, Store.addressForItem(this@MainActivity, it))
                                         }
+                                        if (!isFinishing && !isDestroyed) reload()
                                     }
-                                } catch (ignored: Throwable) {
+                                } catch (e: Exception) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                    Log.w("TransportPrediction", PredictionFailure.message(e))
                                 }
                             }
                         }
@@ -625,61 +599,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 详情落库（latestText/state/eta + 跟踪通知），有更新返回 true。saveMutex 串行化防并行丢更新。 */
-    private suspend fun applyDetail(old: ExpressItem, detail: com.halo.expressassistant.data.ExpressDetail): Boolean {
-        val last = detail.data.firstOrNull { it.context.isNotBlank() } ?: detail.data.firstOrNull() ?: return false
-        val newText = last.context
-        val newTime = last.formattedTime.ifBlank { last.time }
-        var notifiedText = old.notifiedText
-        var notifiedTime = old.notifiedTime
-        if (old.tracked) {
-            if (notifiedText.isBlank() && notifiedTime.isBlank()) {
-                notifiedText = newText
-                notifiedTime = newTime
-            } else if (newTime.isNotEmpty() && newTime > notifiedTime) {
-                TrackingNotifier.notify(this@MainActivity, old.copy(latestText = newText, latestTime = newTime))
-                notifiedText = newText
-                notifiedTime = newTime
+    private suspend fun applyDetail(old: ExpressItem, detail: ExpressDetail): Boolean {
+        var notify: ExpressItem? = null
+        var changed = false
+        Store.updateItem(this, old.mailNo) { current ->
+            var merged = TrackingSnapshot.merge(current, detail)
+            if (current.tracked && merged.latestTime.isNotBlank()) {
+                val first = current.notifiedText.isBlank() && current.notifiedTime.isBlank()
+                if (first || TrackingSnapshot.isNewerTime(merged.latestTime, current.notifiedTime)) {
+                    if (!first) notify = merged
+                    merged = merged.copy(notifiedTime = merged.latestTime, notifiedText = merged.latestText)
+                }
             }
+            changed = merged != current
+            merged
         }
-        saveMutex.lock()
-        try {
-            val items = Store.items(this@MainActivity).toMutableList()
-            val idx = items.indexOfFirst { it.mailNo == old.mailNo }
-            if (idx < 0) return false
-            items[idx] = items[idx].copy(
-                latestText = newText,
-                latestTime = newTime,
-                notifiedText = notifiedText,
-                notifiedTime = notifiedTime,
-                state = detail.state,
-                eta = com.halo.expressassistant.api.EtaParser.extract(
-                    detail.data.joinToString(" ") { it.context }
-                ).ifBlank { items[idx].eta }
-            )
-            Store.saveItems(this@MainActivity, items)
-            return true
-        } finally {
-            saveMutex.unlock()
-        }
+        notify?.let { TrackingNotifier.notify(this, it) }
+        return changed
     }
 
     private fun maybeAutoSync() {
-        if (!Store.hasAnyAccount(this)) return
-        val now = System.currentTimeMillis()
-        if (now - Store.lastAutoSync(this) < 60_000) return
-        Store.setLastAutoSync(this, now)
-        // 与 syncAll 相同的 skip_channels 处理：冷启动自动化调试时也能跳过指定渠道
-        val skip = intent.getStringExtra("skip_channels")
-            ?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }?.toSet() ?: emptySet()
-        CoroutineScope(Dispatchers.Main).launch {
-            try {
-                SyncEngine.sync(this@MainActivity, skip)
-                refreshAllDetails()
-                reload()
-            } catch (e: Throwable) {
-                // 静默失败，用户手动同步时会看到提示
-            }
-        }
+        if (!Store.hasAnyAccount(this) || System.currentTimeMillis() - Store.lastAutoSync(this) < 60_000) return
+        syncAll(showFeedback = false)
     }
 
     private fun openDetail(item: ExpressItem) {
@@ -719,7 +660,6 @@ class MainActivity : AppCompatActivity() {
                         return@setOnClickListener
                     }
                     sheet.dismiss()
-                    val items = Store.items(this@MainActivity).toMutableList()
                     CoroutineScope(Dispatchers.Main).launch {
                         val matched = withContext(Dispatchers.IO) {
                             if (Store.xiaomiToken(this@MainActivity).isNotEmpty()) {
@@ -742,18 +682,23 @@ class MainActivity : AppCompatActivity() {
                             } else {
                                 null
                             }
-                        items.add(
+                        val latestItems = Store.items(this@MainActivity).toMutableList()
+                        if (latestItems.any { it.mailNo == mailNo }) {
+                            Toast.makeText(this@MainActivity, "该单号已在列表中：$mailNo", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        latestItems.add(
                             ExpressItem(
                                 System.currentTimeMillis().toString(),
                                 company?.comCode ?: "auto",
                                 company?.name ?: "自动识别",
                                 mailNo,
                                 state = 0,
-                                stateNum = 105,
+                                stateNum = 104,
                                 originalName = company?.name ?: "自动识别"
                             )
                         )
-                        Store.saveItems(this@MainActivity, items)
+                        Store.saveItems(this@MainActivity, latestItems)
                         reload()
                         Toast.makeText(this@MainActivity, "已添加快递 $mailNo", Toast.LENGTH_SHORT).show()
                     }
@@ -789,18 +734,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val icon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(14) }
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            setBackgroundResource(com.halo.expressassistant.R.drawable.bg_status_chip)
-            load(item.iconUrl) {
-                crossfade(true)
-                placeholder(com.halo.expressassistant.R.drawable.ic_package)
-                error(com.halo.expressassistant.R.drawable.ic_package)
-                transformations(CircleCropTransformation())
-            }
-            if (item.iconUrl.isBlank()) setImageResource(com.halo.expressassistant.R.drawable.ic_package)
+        val icon = ParcelThumbnail(this).apply {
+            val size = resources.getDimensionPixelSize(R.dimen.parcel_thumbnail_size)
+            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = dp(12) }
+            bind(item.iconUrl)
         }
         header.addView(icon)
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -856,19 +793,17 @@ class MainActivity : AppCompatActivity() {
                 setTrackColor(MaterialColors.getColor(this@MainActivity, android.R.attr.colorControlNormal, 0))
             }
             content.addView(progressBar)
-            val eta = item.eta.ifBlank { item.aiEta }
-            if (eta.isNotBlank()) {
-                val etaView = TextView(this).apply {
-                    text = "预计送达：$eta"
-                    textSize = 13f
-                    setTextColor(primary())
-                    setPadding(0, dp(6), 0, 0)
-                }
-                etaText = etaView
-                content.addView(etaView)
+            val eta = item.arrivalText()
+            val etaView = TextView(this).apply {
+                text = "预计送达：$eta"
+                visibility = if (eta.isBlank()) View.GONE else View.VISIBLE
+                textSize = 13f
+                setTextColor(primary())
+                setPadding(0, dp(6), 0, 0)
             }
-            val statusChanged = item.aiProgressAt.isEmpty() || item.aiProgressAt != item.latestTime
-            if (progress < 0 || statusChanged) {
+            etaText = etaView
+            content.addView(etaView)
+            if (TransportPrediction.needsRefresh(item, Store.addressForItem(this, item))) {
                 computeAiProgressForSheet(item, progressText, progressBar, etaText)
             }
         }
@@ -989,7 +924,7 @@ class MainActivity : AppCompatActivity() {
             box.removeAllViews()
             // 使用全局默认（清除指定）
             val useDefault = MaterialButton(this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = "使用全局默认（${Store.homeAddress(this@MainActivity).take(16) ?: ""}）"
+                text = "使用全局默认（${Store.homeAddress(this@MainActivity).take(16)}）"
                 textSize = 13f
                 gravity = android.view.Gravity.START
                 setOnClickListener {
@@ -1021,11 +956,9 @@ class MainActivity : AppCompatActivity() {
 
     /** 写回单件指定地址（并让 AI 进度失效重算） */
     private fun setItemAddress(item: ExpressItem, addressId: String) {
-        val items = Store.items(this).map {
-            if (it.mailNo == item.mailNo) it.copy(addressId = addressId, aiProgress = -1, aiEta = "", aiProgressAt = "")
-            else it
+        Store.updateItem(this, item.mailNo) {
+            it.copy(addressId = addressId, aiProgress = -1, aiEta = "", aiProgressAt = "", aiPredictionKey = "", aiPredictionAt = 0L)
         }
-        Store.saveItems(this, items)
         reload()
         Toast.makeText(this, if (addressId.isBlank()) "已切换为全局默认地址" else "已指定地址", Toast.LENGTH_SHORT).show()
     }
@@ -1120,34 +1053,29 @@ class MainActivity : AppCompatActivity() {
     ) {
         CoroutineScope(Dispatchers.Main).launch {
             try {
-                val detail = withContext(Dispatchers.IO) {
+                val trajectory = if (item.source == "xiaomi") withContext(Dispatchers.IO) {
                     val account = Store.accountForItem(this@MainActivity, item)
                     val cred = account?.let { Store.parseXiaomiCred(it.payload) } ?: Store.xiaomiCred(this@MainActivity)
-                    com.halo.expressassistant.api.XiaomiDetail.fetchWith(this@MainActivity, item, cred)
-                }
-                val trajectory = detail.data.joinToString("\n") { "${it.time} ${it.context}" }
-                val (progress, eta) = AiClient.computeProgress(
-                    this@MainActivity, item, trajectory,
-                    Store.addressForItem(this@MainActivity, item)
+                    val detail = com.halo.expressassistant.api.XiaomiDetail.fetchWith(this@MainActivity, item, cred)
+                    Store.updateItem(this@MainActivity, item.mailNo) { TrackingSnapshot.merge(it, detail) }
+                    detail.data.joinToString("\n") { "${it.time} ${it.context}" }
+                } else AiClient.cachedTrajectory(this@MainActivity, item)
+                val snapshot = Store.items(this@MainActivity).firstOrNull { it.mailNo == item.mailNo } ?: item
+                val prediction = AiClient.computeProgress(
+                    this@MainActivity, snapshot, trajectory,
+                    Store.addressForItem(this@MainActivity, snapshot)
                 )
-                if (progress >= 0) {
-                    val items = Store.items(this@MainActivity).map {
-                        if (it.mailNo == item.mailNo) {
-                            it.copy(
-                                aiProgress = progress,
-                                aiEta = eta,
-                                aiProgressAt = it.latestTime
-                            )
-                        } else {
-                            it
-                        }
-                    }
-                    Store.saveItems(this@MainActivity, items)
+                if (prediction.valid) {
+                    val saved = Store.updateItem(this@MainActivity, item.mailNo) {
+                        prediction.applyTo(it, Store.addressForItem(this@MainActivity, it))
+                    } ?: snapshot
                     // ETA/进度实时跟上：小组件同步刷新（App 内列表已由下方 reload 覆盖）
-                    com.halo.expressassistant.widget.ExpressWidgetProvider.updateAll(this@MainActivity)
-                    progressText.text = "运输进度：$progress%"
+                    val progress = displayProgress(saved)
+                    progressText.text = if (progress >= 0) "运输进度：$progress%" else "运输进度：--"
                     bar.isIndeterminate = false
-                    bar.setProgressCompat(progress, true)
+                    if (progress >= 0) bar.setProgressCompat(progress, true)
+                    val eta = saved.arrivalText()
+                    etaText?.visibility = if (eta.isBlank()) View.GONE else View.VISIBLE
                     if (eta.isNotBlank()) {
                         etaText?.text = "预计送达：$eta"
                         etaText?.visibility = View.VISIBLE
@@ -1157,27 +1085,27 @@ class MainActivity : AppCompatActivity() {
                     progressText.text = "运输进度：--"
                     bar.isIndeterminate = false
                 }
-            } catch (e: Throwable) {
-                progressText.text = "运输进度：--"
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                progressText.text = "运输进度：暂无预测"
                 bar.isIndeterminate = false
+                etaText?.apply {
+                    val current = Store.items(this@MainActivity).firstOrNull { it.mailNo == item.mailNo } ?: item
+                    text = listOf(current.arrivalText().takeIf { it.isNotBlank() }?.let { "预计送达：$it" },
+                        PredictionFailure.message(e)).filterNotNull().joinToString("\n")
+                    visibility = View.VISIBLE
+                    setOnClickListener { computeAiProgressForSheet(current, progressText, bar, this) }
+                }
             }
         }
     }
 
     private fun updateTracked(item: ExpressItem, tracked: Boolean) {
         if (tracked) Store.ensurePollingDefault(this)
-        val items = Store.items(this).map {
-            if (it.mailNo == item.mailNo) {
-                if (tracked) {
-                    it.copy(tracked = true, notifiedText = it.latestText, notifiedTime = it.latestTime)
-                } else {
-                    it.copy(tracked = false)
-                }
-            } else {
-                it
-            }
+        Store.updateItem(this, item.mailNo) {
+            if (tracked) it.copy(tracked = true, notifiedText = it.latestText, notifiedTime = it.latestTime)
+            else it.copy(tracked = false)
         }
-        Store.saveItems(this, items)
         android.widget.Toast.makeText(
             this,
             if (tracked) "已开启跟踪，有新动态会通知你" else "已关闭跟踪",
@@ -1230,10 +1158,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     val name = input.text?.toString()?.trim().orEmpty()
                     if (name.isNotEmpty()) {
-                        val items = Store.items(this@MainActivity).map {
-                            if (it.mailNo == item.mailNo) it.copy(companyName = name) else it
-                        }
-                        Store.saveItems(this@MainActivity, items)
+                        Store.updateItem(this@MainActivity, item.mailNo) { it.copy(companyName = name) }
                         reload()
                         sheet.dismiss()
                     }

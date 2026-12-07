@@ -1,5 +1,6 @@
 package com.halo.expressassistant.widget
 
+import com.halo.expressassistant.data.arrivalText
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -48,6 +49,7 @@ class ExpressWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == ACTION_REFRESH) {
+            val pending = goAsync()
             CoroutineScope(Dispatchers.Main).launch {
                 try {
                     val act = App.topActivity
@@ -68,6 +70,8 @@ class ExpressWidgetProvider : AppWidgetProvider() {
                     Log.w("WidgetRefresh", "refresh fail", e)
                     Toast.makeText(context, e.message ?: "同步失败", Toast.LENGTH_LONG).show()
                     updateAll(context)
+                } finally {
+                    pending.finish()
                 }
             }
         }
@@ -176,7 +180,8 @@ class ExpressWidgetProvider : AppWidgetProvider() {
                 // 换布局资源是 0 action 代价（不像 setTextViewTextSize 是 32×3 个反射 action），
                 // 且 layout id 一变桌面就重新 inflate，天然没有陈旧状态。
                 val rowDp = (height - HEADER_DP - PADDING_DP - (gridRows - 1)) / gridRows
-                val compact = rowDp < ROW_DP_ROOMY
+                val compact = rowDp < ROW_DP_ROOMY || gridCols >= 8
+                val narrowTime = (width - 16) / gridCols < 70
                 // 连紧凑版都塞不下三行的极矮组件（每行 < 34dp）才退让，藏掉时间行保住头像+状态
                 val showTime = rowDp >= ROW_DP_MIN_3LINE
                 val views = RemoteViews(
@@ -233,7 +238,7 @@ class ExpressWidgetProvider : AppWidgetProvider() {
                     if (item == null) {
                         bindPlaceholder(context, views, cellN, showTime, sorted.isNotEmpty())
                     } else {
-                        bindCell(context, views, cellN, item, id, i, showTime)
+                        bindCell(context, views, cellN, item, id, i, showTime, narrowTime)
                     }
                 }
                 views.setOnClickPendingIntent(R.id.widget_refresh, refreshPending(context))
@@ -246,7 +251,7 @@ class ExpressWidgetProvider : AppWidgetProvider() {
                 )
                 val counts = countsOf(items)
                 views.setTextViewText(R.id.widget_small_summary, smallSummary(items, counts))
-                views.setTextViewText(R.id.widget_small_detail, smallDetail(items))
+                views.setTextViewText(R.id.widget_small_detail, smallDetail(context, items))
                 views.setOnClickPendingIntent(R.id.widget_root, openAppPending(context))
                 manager.updateAppWidget(id, views)
             }
@@ -259,7 +264,8 @@ class ExpressWidgetProvider : AppWidgetProvider() {
             item: ExpressItem?,
             widgetId: Int,
             index: Int,
-            showTime: Boolean
+            showTime: Boolean,
+            narrowTime: Boolean
         ) {
             if (item == null) return
             val avatarId = idOf(context, "widget_cell_${cellN}_avatar")
@@ -274,7 +280,7 @@ class ExpressWidgetProvider : AppWidgetProvider() {
             // 时间行按行高预算开关，且 GONE 也要显式发（reapply 会残留上一次的 VISIBLE）
             if (showTime) {
                 views.setViewVisibility(timeId, View.VISIBLE)
-                views.setTextViewText(timeId, timeOf(item))
+                views.setTextViewText(timeId, timeOf(item, narrowTime))
             } else {
                 views.setViewVisibility(timeId, View.GONE)
             }
@@ -357,20 +363,10 @@ class ExpressWidgetProvider : AppWidgetProvider() {
             )
 
         /**
-         * 时间行文案。优先 ETA（取"X月X日"），否则用轨迹时间的 MM-dd。
-         * **统一去掉"预计"前缀**：最窄档（8 列列宽仅约 43dp）"预计今天送达"会被横向省略成
-         * "预计今…"，而"今天送达"任何档位都放得下；宽松档也一并去掉，保持各件数文案一致。
+         * 保留小时，使用数字日期为窄列留出空间；没有小时信息时只显示已有日期。
          */
-        private fun timeOf(item: ExpressItem): String {
-            val eta = item.eta.ifBlank { item.aiEta }
-            if (eta.isNotBlank()) {
-                val hit = Regex("(\\d{1,2}月\\d{1,2}日)").find(eta)?.groupValues?.get(1)
-                if (hit != null) return hit
-                return etaBody(eta).take(7)
-            }
-            val t = item.latestTime.trim()
-            if (t.isBlank()) return ""
-            return if (t.length >= 10 && t[4] == '-') t.substring(5, 10) else t.take(7)
+        private fun timeOf(item: ExpressItem, narrow: Boolean): String {
+            return com.halo.expressassistant.data.DeliveryEta.compact(item, narrow = narrow)
         }
 
         /** 去掉 ETA 文案里的"预计/预计于"前缀（"预计今天送达" → "今天送达"） */
@@ -406,17 +402,23 @@ class ExpressWidgetProvider : AppWidgetProvider() {
             return sb.toString()
         }
 
-        private fun smallDetail(items: List<ExpressItem>): String {
+        private fun smallDetail(context: Context, items: List<ExpressItem>): String {
             val inTransit = items.sortedBy { orderOf(it) }.firstOrNull {
                 sectionKeyOf(it) in setOf("delivering", "shipped", "notshipped")
             }
             if (inTransit == null) return "点击打开快递助手"
-            val eta = etaBody(inTransit.eta.ifBlank { inTransit.aiEta })
+            val goods = Store.jdGoods(context)[inTransit.mailNo]
+            val title = goods?.shortName?.ifBlank { goods.name }.orEmpty().ifBlank { inTransit.companyName }
+            if (com.halo.expressassistant.data.isAwaitingPickup(inTransit)) {
+                val code = inTransit.pickupCode.takeIf { it.isNotBlank() }?.let { "取件码 $it" } ?: "待取件"
+                return "$title · $code"
+            }
+            val eta = etaBody(inTransit.arrivalText())
             return if (eta.isNotBlank()) {
                 // eta 本身多半自带"预计"，这里去前缀再拼，避免"预计 预计今天送达"
-                "${inTransit.companyName} · 预计 $eta"
+                "$title · 预计 $eta"
             } else {
-                "${inTransit.companyName} · ${inTransit.latestText.ifBlank { inTransit.stateLabel() }}"
+                "$title · ${inTransit.latestText.ifBlank { inTransit.stateLabel() }}"
             }
         }
 

@@ -8,7 +8,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.view.ViewGroup;
-import android.webkit.CookieManager;
 import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -35,6 +34,7 @@ public class XiaomiLoginActivity extends Activity {
     private static final String TAG = "XiaomiLogin";
 
     private WebView web;
+    private OrderLoginBrowser browser;
     private TextView output;
     private boolean working;
     /* 记录最近一次页面 URL：手机号登录时 URL 带 _user=1xxxxxxxxxx，可直接提取 */
@@ -46,8 +46,8 @@ public class XiaomiLoginActivity extends Activity {
         @Override
         public void run() {
             if (working || isFinishing()) return;
-            String cookies = CookieManager.getInstance().getCookie("https://account.xiaomi.com");
-            String stsCookies = CookieManager.getInstance().getCookie("https://api.assistant.miui.com");
+            String cookies = browser.getCookies().getCookie("https://account.xiaomi.com");
+            String stsCookies = browser.getCookies().getCookie("https://api.assistant.miui.com");
             if ((cookies != null && cookies.contains("passToken=")) ||
                     (stsCookies != null && (stsCookies.contains("serviceToken=") ||
                             stsCookies.contains("assistant_serviceToken=")))) {
@@ -84,13 +84,9 @@ public class XiaomiLoginActivity extends Activity {
 
         setContentView(root);
 
-        // 统一根治：登录页打开即清全部 WebView Cookie（域级 cookie 按 host expire 删不掉，必须 removeAllCookies）
-        {
-            android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
-            cm.removeAllCookies(null);
-            cm.flush();
-            Log.i(TAG, "xiaomi login opened -> removed all webview cookies");
-        }
+        browser = new OrderLoginBrowser(web, "xiaomi", ".xiaomi.com",
+                java.util.Arrays.asList("https://account.xiaomi.com", "https://passport.xiaomi.com", "https://api.assistant.miui.com"),
+                java.util.Arrays.asList("passToken", "userId", "cUserId", "serviceToken", "assistant_serviceToken"));
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -99,8 +95,6 @@ public class XiaomiLoginActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setUserAgentString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
 
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -113,7 +107,7 @@ public class XiaomiLoginActivity extends Activity {
                     } catch (Throwable ignored) {}
                 }
                 append("页面: " + url + "\n");
-                Log.i(TAG, "page: " + url);
+                Log.i(TAG, "page host=" + android.net.Uri.parse(url).getHost());
                 logCookies();
                 if (!working && url.contains("fe/service/identity/authStart")) {
                     append("请在页面内完成登录：输入手机号密码或验证码，并按提示完成安全验证。\n");
@@ -152,7 +146,7 @@ public class XiaomiLoginActivity extends Activity {
         new Thread(() -> {
             try {
                 String location = XiaomiPassport.INSTANCE.getLoginUrl();
-                runOnUiThread(() -> web.loadUrl(location));
+                runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) browser.open(web, location); });
             } catch (Throwable t) {
                 append("打开登录页失败: " + t + "\n");
             }
@@ -165,9 +159,8 @@ public class XiaomiLoginActivity extends Activity {
         logCookies();
         new Thread(() -> {
             try {
-                String cookies = CookieManager.getInstance().getCookie("https://account.xiaomi.com");
+                String cookies = browser.getCookies().getCookie("https://account.xiaomi.com");
                 if (cookies == null) cookies = "";
-                append("cookies: " + cookies + "\n");
                 Map<String, String> map = parseCookies(cookies);
                 String passToken = map.get("passToken");
                 String userId = map.get("userId");
@@ -175,7 +168,7 @@ public class XiaomiLoginActivity extends Activity {
                 String cUserId = map.get("cUserId");
 
                 // 优先使用页面 STS 跳转已经拿到的令牌（新版流程）
-                String stsCookies = CookieManager.getInstance().getCookie("https://api.assistant.miui.com");
+                String stsCookies = browser.getCookies().getCookie("https://api.assistant.miui.com");
                 String token = null;
                 if (stsCookies != null) {
                     Map<String, String> stsMap = parseCookies(stsCookies);
@@ -215,7 +208,7 @@ public class XiaomiLoginActivity extends Activity {
                 List<String> phones = detected.isEmpty()
                         ? Store.INSTANCE.xiaomiPhones(this)
                         : detected;
-                Log.i(TAG, "phones=" + phones + " (auto=" + detected.size() + ")");
+                Log.i(TAG, "bound phone count=" + phones.size());
                 // 多源绑定：每次登录 = 追加一个可绑定的账号
                 Store.INSTANCE.addXiaomiAccount(
                         this,
@@ -323,7 +316,7 @@ public class XiaomiLoginActivity extends Activity {
     }
 
     private void logCookies() {
-        String cookies = CookieManager.getInstance().getCookie("https://account.xiaomi.com");
+        String cookies = browser.getCookies().getCookie("https://account.xiaomi.com");
         if (cookies == null || cookies.isEmpty()) {
             Log.i(TAG, "cookies: <none>");
             return;

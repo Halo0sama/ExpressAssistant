@@ -67,16 +67,16 @@ object PddWeb {
     fun cookieManager(web: WebView): CookieManager =
         if (isolated) WebViewCompat.getProfile(web).cookieManager else CookieManager.getInstance()
 
-    fun persistSession(context: Context, web: WebView, expectedCookies: String) {
+    fun persistSession(context: Context, web: WebView, expectedCookies: String, verified: Boolean = false) {
         val cm = cookieManager(web)
         val fresh = cm.getCookie(ORDERS_URL).orEmpty()
         val uid = PddSession.userId(expectedCookies)
         if (!PddSession.hasCredentials(fresh) || PddSession.userId(fresh) != uid) return
         val account = Store.accounts(context, Store.CH_PDD).firstOrNull {
-            PddSession.userId(Store.cookieOf(it.payload)) == uid
+            Store.cookieOf(it.payload) == expectedCookies
         } ?: return
-        val payload = JSONObject(account.payload).put("cookie", fresh).toString()
-        if (payload != account.payload) Store.updateAccount(context, Store.CH_PDD, account.copy(payload = payload))
+        Store.recordAccountSession(context, Store.CH_PDD, account, expired = !verified && account.sessionExpired,
+            freshCookies = fresh)
         cm.flush()
     }
 

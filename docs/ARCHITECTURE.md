@@ -27,6 +27,7 @@
 | `latestText/latestTime` | 最新轨迹与时间 |
 | `eta/aiEta` | 平台预计送达 / AI 预计送达 |
 | `aiProgress/aiProgressAt` | AI 运输进度及其计算时的轨迹时间 |
+| `aiPredictionKey/aiPredictionAt` | 小时级预测输入指纹和计算时间；旧数据默认空指纹，按新规则重算 |
 | `tracked/notifiedText/notifiedTime` | 跟踪通知 |
 | `stateOverride/partitionOverride` | 用户手动改名分区覆盖 |
 | `jumpLinks` | 小米列表返回的电商深链 JSON（“查看来源”用） |
@@ -61,7 +62,7 @@
   source=taobao → TbOrders.fetchSsrTraces(bizOrderId)；失败 → CaiNiaoGoodsResolver.fetchTraces（queryalltrace）
   source=pdd    → PddTraceFetcher.fetch（隐藏 WebView 加载 order_detail.html?order_id= → JS 钩子捕获物流响应）
   → 渲染轨迹时间线；解析取件码写回 item
-  → 商品条：缓存 JdGoods → 缩略图+名称+数量；无缓存且已登录 → 自动溯源（京东 JdOrderResolver / 菜鸟 CaiNiaoGoodsResolver / 拼多多 PddTraceFetcher.resolveGoods）
+  → 商品条：按运单读取 JdGoods。首页、详情和日报通过 OrderGoodsLookup 补查，依据电商来源选择账号与接口。平台拒绝返回商品信息时，详情显示相应状态。
   → 若 AI 进度过期/无效 → AiClient.computeProgress() 计算并写回
 ```
 

@@ -20,6 +20,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
@@ -29,9 +30,11 @@ import com.google.android.material.textfield.TextInputLayout
 import com.halo.expressassistant.ApiServer
 import com.halo.expressassistant.R
 import com.halo.expressassistant.ai.Markdown
+import com.halo.expressassistant.api.PlatformSessionExpired
 import com.halo.expressassistant.api.XiaomiApi
 import com.halo.expressassistant.data.Store
 import com.halo.expressassistant.databinding.ActivitySettingsBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -42,7 +45,14 @@ import java.util.Locale
 class SettingsActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivitySettingsBinding
+    private val retryingAccounts = mutableSetOf<String>()
     private var addressInput: EditText? = null
+    private var aiRouteButton: MaterialButton? = null
+    override fun onResume() {
+        super.onResume()
+        aiRouteButton?.text = "AI 接口 · ${com.halo.skylark.sdk.HubClient.aiLabel()}"
+        if (::binding.isInitialized) refreshButtons()
+    }
     private val requestXiaomi = 100
     private val requestJd = 101
     private val requestTb = 102
@@ -75,6 +85,15 @@ class SettingsActivity : AppCompatActivity() {
         binding.rowAbout.setOnClickListener { showAboutSheet() }
         binding.rowSupport.setOnClickListener { showSupportDialog() }
         refreshButtons()
+        if (savedInstanceState == null) {
+            binding.root.post {
+                when (intent.getStringExtra(EXTRA_PLATFORM)) {
+                    Store.CH_TAOBAO -> showTbSheet()
+                    Store.CH_JD -> showJdSheet()
+                    Store.CH_PDD -> showPddSheet()
+                }
+            }
+        }
     }
 
     /** 支持一下：展示微信赞赏码（截图/长按保存即可） */
@@ -106,10 +125,10 @@ class SettingsActivity : AppCompatActivity() {
     private fun refreshButtons() {
         binding.aiSummary.text = "对话风格：${Store.aiStyleLabel(this)} · 接口 / 日报 / 对话"
         binding.themeSummary.text = themeLabel()
-        binding.xiaomiLoginSummary.text = accountSummary(Store.CH_XIAOMI, "小米")
-        binding.jdLoginSummary.text = accountSummary(Store.CH_JD, "京东")
-        binding.tbLoginSummary.text = accountSummary(Store.CH_TAOBAO, "淘宝")
-        binding.pddLoginSummary.text = accountSummary(Store.CH_PDD, "拼多多")
+        binding.xiaomiLoginSummary.text = accountSummary(Store.CH_XIAOMI)
+        binding.jdLoginSummary.text = accountSummary(Store.CH_JD)
+        binding.tbLoginSummary.text = accountSummary(Store.CH_TAOBAO)
+        binding.pddLoginSummary.text = accountSummary(Store.CH_PDD)
         binding.hiddenSummary.text = "${Store.xiaomiHidden(this).size} 个已删除"
         val poll = Store.pollIntervalMin(this)
         binding.pollSummary.text = if (poll <= 0) "默认关闭" else "每 $poll 分钟 · 仅轮询有在途跟踪件的平台"
@@ -121,25 +140,6 @@ class SettingsActivity : AppCompatActivity() {
         binding.addressSummary.text = addressSummaryLabel()
     }
 
-    /** 清除小米域 WebView Cookie（被 removeAllCookies 取代；保留兼容引用） */
-    private fun clearXiaomiCookies() {
-        val cm = android.webkit.CookieManager.getInstance()
-        for (host in listOf(
-            "https://account.xiaomi.com",
-            "https://api.assistant.miui.com",
-            "https://i.mi.com",
-            "https://passport.xiaomi.com"
-        )) {
-            val cookie = cm.getCookie(host) ?: continue
-            for (part in cookie.split(";")) {
-                val k = part.trim().split("=", limit = 2).getOrNull(0)?.trim() ?: continue
-                if (k.isEmpty()) continue
-                cm.setCookie(host, "$k=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/")
-            }
-        }
-        cm.flush()
-    }
-
     private fun addressSummaryLabel(): String {        val list = Store.addresses(this)
         if (list.isEmpty()) return "未设置 · 用于 AI 计算进度"
         val activeId = Store.activeAddressId(this)
@@ -147,12 +147,14 @@ class SettingsActivity : AppCompatActivity() {
         return "${a.label} · ${a.address.take(14)}"
     }
 
-    private fun accountSummary(channel: String, name: String): String {
+    private fun accountSummary(channel: String): String {
         val list = Store.accounts(this, channel)
         if (list.isEmpty()) return "未绑定"
         val enabled = list.count { it.enabled }
         val first = list.firstOrNull { it.enabled } ?: list.first()
         val tail = if (enabled != list.size) "（启用 $enabled/${list.size}）" else ""
+        val expired = list.count { it.enabled && it.sessionExpired }
+        if (expired > 0) return "登录已过期 $expired 个 · 点击管理"
         return "已绑定 ${list.size} 个 · ${first.label.take(16)}$tail"
     }
 
@@ -172,8 +174,38 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == requestXiaomi || requestCode == requestJd || requestCode == requestTb || requestCode == requestPdd) {
-            refreshButtons()
+        val channel = when (requestCode) {
+            requestXiaomi -> Store.CH_XIAOMI
+            requestJd -> Store.CH_JD
+            requestTb -> Store.CH_TAOBAO
+            requestPdd -> Store.CH_PDD
+            else -> return
+        }
+        refreshButtons()
+        if (resultCode == RESULT_OK) {
+            lifecycleScope.launch {
+                syncPlatform(channel)
+                refreshButtons()
+            }
+        }
+    }
+
+    private suspend fun syncPlatform(channel: String, accountId: String? = null): SyncEngine.ChannelStatus? {
+        return try {
+            val report = SyncEngine.sync(
+                this, skip = Store.CHANNELS.filter { it != channel }.toSet(),
+                onlyAccount = accountId?.let { channel to it }, retryExpired = accountId != null
+            )
+            report.statuses.firstOrNull()?.also { status ->
+                if (status.error == null) lifecycleScope.launch {
+                    OrderGoodsLookup.backfill(this@SettingsActivity, Store.items(this@SettingsActivity)
+                        .filter { com.halo.expressassistant.data.isInTransit(it) })
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            SyncEngine.ChannelStatus(channel, 0, e.message ?: "同步失败")
         }
     }
 
@@ -181,6 +213,11 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun showAiSheet() {
         val (sheet, container) = Sheets.create(this, "云雀", "对话风格、接口与对话")
+        container.addView(MaterialButton(this).apply {
+            aiRouteButton = this
+            text = "AI 接口 · ${com.halo.skylark.sdk.HubClient.aiLabel()}"
+            setOnClickListener { startActivity(com.halo.skylark.sdk.HubClient.connectIntent(this@SettingsActivity)) }
+        })
 
         container.addView(Sheets.sectionTitle(this, "对话风格"))
         val styleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -775,6 +812,20 @@ class SettingsActivity : AppCompatActivity() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         container.addView(list)
 
+        fun openLogin() {
+            fun go() {
+                sheet.dismiss()
+                startActivityForResult(Intent(this@SettingsActivity, loginActivity), requestCode)
+            }
+            if (loginWarning == null) go()
+            else MaterialAlertDialogBuilder(this@SettingsActivity)
+                .setTitle("登录提示")
+                .setMessage(loginWarning)
+                .setPositiveButton("继续登录") { _, _ -> go() }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+
         fun render() {
             list.removeAllViews()
             val accounts = Store.accounts(this@SettingsActivity, channel)
@@ -804,8 +855,10 @@ class SettingsActivity : AppCompatActivity() {
                     val phones = if (channel == Store.CH_XIAOMI) Store.parseXiaomiCred(a.payload).phones else emptyList()
                     text = when {
                         !a.enabled -> "已停用"
+                        a.id in retryingAccounts -> "正在重新同步"
+                        a.sessionExpired -> PlatformSessionExpired.MESSAGE
                         channel == Store.CH_XIAOMI && phones.isNotEmpty() -> "已绑手机号：" + phones.joinToString("、") { Store.maskPhone(it) }
-                        else -> "同步中"
+                        else -> "已启用"
                     }
                     textSize = 12f
                     setTextColor(onSurfaceVariant())
@@ -824,7 +877,8 @@ class SettingsActivity : AppCompatActivity() {
                 topRow.addView(SwitchMaterial(this).apply {
                     isChecked = a.enabled
                     setOnCheckedChangeListener { _, checked ->
-                        Store.updateAccount(this@SettingsActivity, channel, a.copy(enabled = checked))
+                        val current = Store.accountById(this@SettingsActivity, channel, a.id) ?: return@setOnCheckedChangeListener
+                        Store.updateAccount(this@SettingsActivity, channel, current.copy(enabled = checked))
                         refreshButtons()
                         render()
                     }
@@ -851,6 +905,41 @@ class SettingsActivity : AppCompatActivity() {
                         ).apply { marginStart = dp(6) }
                     )
                 }
+                fun retry() {
+                    if (!retryingAccounts.add(a.id)) return
+                    render()
+                    lifecycleScope.launch {
+                        val status = try {
+                            syncPlatform(channel, a.id)
+                        } finally {
+                            retryingAccounts.remove(a.id)
+                            refreshButtons()
+                            if (sheet.isShowing) render()
+                        }
+                        if (!sheet.isShowing) return@launch
+                        if (status?.error == PlatformSessionExpired.MESSAGE) {
+                            MaterialAlertDialogBuilder(this@SettingsActivity)
+                                .setTitle("登录已过期")
+                                .setMessage("平台要求重新登录。登录后会自动同步。")
+                                .setPositiveButton("重新登录") { _, _ -> openLogin() }
+                                .setNegativeButton("稍后", null)
+                                .show()
+                        } else {
+                            Toast.makeText(this@SettingsActivity, status?.error ?: "同步完成", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                if (a.enabled && a.id !in retryingAccounts) {
+                    if (a.sessionExpired) {
+                        card.addView(MaterialButton(this@SettingsActivity).apply {
+                            text = "重新同步"
+                            setOnClickListener { retry() }
+                        })
+                        opBtn("重新登录") { openLogin() }
+                    } else {
+                        opBtn("重新同步") { retry() }
+                    }
+                }
                 opBtn("改名") { showRenameAccount(channel, a) { render() } }
                 // 手机号绑定入口已按需移除（小米渠道可选功能；已有绑定数据仍生效）
                 opBtn("移除", danger = true) {
@@ -859,14 +948,9 @@ class SettingsActivity : AppCompatActivity() {
                         .setMessage("确认移除「${a.label}」？该账号的快递件将不再同步。")
                         .setPositiveButton("移除") { _, _ ->
                             Store.removeAccount(this@SettingsActivity, channel, a.id)
-                            // 域级 cookie（.taobao.com/.jd.com 等）按 host expire 删不掉，统一真删全部 WebView Cookie（Store 凭证不受影响，同步时重新注入）
-                            if (channel == Store.CH_PDD) {
-                                val profile = org.json.JSONObject(a.payload).optString("webProfile")
-                                if (PddWeb.isolated) PddWeb.clearProfile(profile)
-                                else PddCapture.clearCookies()
-                            } else {
-                                android.webkit.CookieManager.getInstance().removeAllCookies(null)
-                                android.webkit.CookieManager.getInstance().flush()
+                            if (channel == Store.CH_PDD && PddWeb.isolated) {
+                                val profile = runCatching { JSONObject(a.payload).optString("webProfile") }.getOrDefault("")
+                                PddWeb.clearProfile(profile)
                             }
                             refreshButtons()
                             render()
@@ -884,25 +968,7 @@ class SettingsActivity : AppCompatActivity() {
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { topMargin = dp(10) }
-                    setOnClickListener {
-                        fun go() {
-                            sheet.dismiss()
-                            startActivityForResult(
-                                Intent(this@SettingsActivity, loginActivity),
-                                requestCode
-                            )
-                        }
-                        if (loginWarning == null) {
-                            go()
-                        } else {
-                            MaterialAlertDialogBuilder(this@SettingsActivity)
-                                .setTitle("登录提示")
-                                .setMessage(loginWarning)
-                                .setPositiveButton("继续登录") { _, _ -> go() }
-                                .setNegativeButton("取消", null)
-                                .show()
-                        }
-                    }
+                    setOnClickListener { openLogin() }
                 }
             )
         }
@@ -925,7 +991,8 @@ class SettingsActivity : AppCompatActivity() {
             .setView(edit)
             .setPositiveButton("保存") { _, _ ->
                 val n = edit.text?.toString()?.trim().orEmpty()
-                Store.updateAccount(this, channel, account.copy(label = if (n.isNotEmpty()) n else account.label))
+                val current = Store.accountById(this, channel, account.id) ?: return@setPositiveButton
+                Store.updateAccount(this, channel, current.copy(label = n.ifBlank { current.label }))
                 refreshButtons()
                 onDone()
             }
@@ -1801,6 +1868,7 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_PLATFORM = "settings_platform"
         private const val REQUEST_LOCATION = 4001
     }
 }

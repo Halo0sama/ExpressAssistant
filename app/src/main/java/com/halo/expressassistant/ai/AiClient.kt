@@ -1,9 +1,18 @@
 package com.halo.expressassistant.ai
 
 import android.content.Context
+import android.util.Log
+import com.halo.expressassistant.data.DetailPoint
+import com.halo.expressassistant.data.TrackingSnapshot
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.DeliveryEta
+import com.halo.expressassistant.data.arrivalText
+import com.halo.expressassistant.data.isAwaitingPickup
+import com.halo.expressassistant.data.sectionKeyOf
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -14,14 +23,14 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 object AiClient {
-    private val client = OkHttpClient.Builder()
+    private val client = OkHttpClient.Builder().addInterceptor(com.halo.skylark.sdk.AiStats.interceptor())
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     private fun systemPrompt(context: Context): String {
-        val persona = when (Store.aiStyle(context)) {
+        val persona = if (com.halo.skylark.sdk.HubClient.hasSharedContext()) "" else when (Store.aiStyle(context)) {
             Store.AI_STYLE_KAWAII ->
                 "你是“云雀酱”，一只超可爱的快递小云雀～元气满满、软萌贴心，说话爱带小尾巴（～、哦、呢、啾），" +
                     "偶尔用颜文字（≧▽≦、・ω・）和拟声词（扑棱扑棱、啾～）。报快递时像给好朋友念小纸条，开心又认真；" +
@@ -68,15 +77,11 @@ object AiClient {
         } ?: return "当前没有支持语音的 AI 配置（需要 qwen-omni 系模型），请在设置里添加"
         if (target.key.isBlank()) return "「${target.label}」还没填 API Key，请先在设置里填写"
 
-        val audioRef = uploadVoice(context, target.key, wav)
+        val audioRef = uploadVoice(target.key, wav)
             ?: return "语音上传失败，请检查网络后重试"
 
         val base = target.base.trimEnd('/')
-        val home = Store.homeAddress(context).trim()
-        val homeLine = if (home.isNotEmpty()) "收件地址：$home\n" else ""
-        val packageSummary = homeLine + items.joinToString("\n") {
-            "- ${it.companyName} ${it.mailNo}：${it.stateLabel()}，分区=${sectionLabelOf(it)}，最新：${it.latestText}（${it.latestTime}）"
-        }
+        val packageSummary = formatPackageSummary(context, items)
         val messages = JSONArray()
             .put(JSONObject().put("role", "system").put("content", systemPrompt(context)))
             .put(JSONObject().put("role", "user").put("content", "当前包裹：\n$packageSummary"))
@@ -98,11 +103,11 @@ object AiClient {
                     )
             )
         )
-        return chatLoop(context, base, target.key, target.model, messages, emptyList()) { _, _ -> "" }
+        return chatLoop(base, target.key, target.model, messages, emptyList()) { _, _ -> "" }
     }
 
     /** 上传 WAV 到 DashScope OSS，返回 oss:// 引用（带 5 分钟有效期的 policy，直接用） */
-    private suspend fun uploadVoice(context: Context, key: String, wav: ByteArray): String? =
+    private suspend fun uploadVoice(key: String, wav: ByteArray): String? =
         withContext(Dispatchers.IO) {
             try {
                 val policyReq = Request.Builder()
@@ -138,11 +143,7 @@ object AiClient {
             }
         }
 
-    /**
-     * 消息组装（对齐前缀缓存：稳定段在前，易变段在后，命中供应商的隐式上下文缓存）：
-     *   [system：人设+规则+记忆（很少变）] → [user：包裹快照（会话内不变）] → [assistant：确认]
-     *   → [历史轮次] → [user：本次问题]
-     */
+    /** Keep chat history append-only within its window. Live package data is fetched by tools. */
     suspend fun askWithTools(
         context: Context,
         items: List<ExpressItem>,
@@ -156,33 +157,43 @@ object AiClient {
         val model = Store.aiModel(context)
         if (key.isBlank()) return "请先在设置里填写 AI API Key"
 
-        val home = Store.homeAddress(context).trim()
-        val homeLine = if (home.isNotEmpty()) "收件地址：$home\n" else ""
-        val packageSummary = homeLine + items.joinToString("\n") {
-            "- ${it.companyName} ${it.mailNo}：${it.stateLabel()}，分区=${sectionLabelOf(it)}，最新：${it.latestText}（${it.latestTime}）"
-        }
-        val messages = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", systemPrompt(context)))
-            .put(
-                JSONObject().put("role", "user")
-                    .put("content", "当前包裹：\n$packageSummary\n\n（以上为本次会话的包裹数据快照，后续提问都基于它。）")
-            )
-            .put(JSONObject().put("role", "assistant").put("content", "包裹数据已读取。"))
+        val messages = JSONArray().put(JSONObject().put("role", "system").put("content",
+            systemPrompt(context) + if (tools.isEmpty()) "" else
+                "\n涉及当前包裹、取件码或到达时间时，调用 list_packages 确认最新数据；涉及轨迹时调用 package_detail。"
+        ))
         if (withHistory) {
             val history = Store.chatHistory(context)
             val previous = if (history.lastOrNull()?.let { it.role == "user" && it.content == question } == true)
                 history.dropLast(1) else history
-            for (m in previous.takeLast(12)) {
+            for (m in previous.takeLast(32)) {
                 messages.put(JSONObject().put("role", m.role).put("content", m.content))
             }
         }
-        messages.put(JSONObject().put("role", "user").put("content", question))
-        return chatLoop(context, base, key, model, messages, tools, executor)
+        val prompt = if (tools.isEmpty() && items.isNotEmpty()) {
+            "当前包裹：\n${formatPackageSummary(context, items)}\n\n任务：$question"
+        } else question
+        messages.put(JSONObject().put("role", "user").put("content", prompt))
+        return chatLoop(base, key, model, messages, tools, executor)
+    }
+
+    /** 组装包裹快照：带商品名、实际承运商与取件码，让仓管 AI 回答“买了什么/到哪了/怎么取” */
+    private fun formatPackageSummary(context: Context, items: List<ExpressItem>): String {
+        val home = Store.homeAddress(context).trim()
+        val homeLine = if (home.isNotEmpty()) "收件地址：$home\n" else ""
+        val goodsMap = Store.jdGoods(context)
+        return homeLine + items.sortedBy { it.mailNo }.joinToString("\n") { it ->
+            val goods = goodsMap[it.mailNo]
+            val goodsName = goods?.shortName?.ifBlank { goods.name }.orEmpty()
+            val titlePart = if (goodsName.isNotBlank()) "$goodsName（${it.companyName}）" else it.companyName
+            val carrierPart = if (it.carrierName.isNotBlank() && it.carrierName != it.companyName) "，承运=${it.carrierName}" else ""
+            val pickupPart = if (it.pickupCode.isNotBlank()) "，取件码=${it.pickupCode}" else if (isAwaitingPickup(it)) "，待取件" else ""
+            val etaPart = if (isAwaitingPickup(it)) "已到驿站/快递柜待取" else it.arrivalText().ifBlank { "未知" }
+            "- $titlePart ${it.mailNo}：${it.stateLabel()}，分区=${sectionLabelOf(it)}$carrierPart$pickupPart，预计送达=$etaPart，最新：${it.latestText}（${it.latestTime}）"
+        }
     }
 
     /** 工具循环：发请求 → 执行工具 → 回填，直到给出最终文本（最多 6 轮） */
     private suspend fun chatLoop(
-        context: Context,
         base: String,
         key: String,
         model: String,
@@ -204,7 +215,8 @@ object AiClient {
             if (tools.isNotEmpty()) {
                 body.put("tools", JSONArray().apply { for (t in tools) put(t) })
             }
-            val resp = post(base, key, body) ?: return "请求失败：无法连接 AI 服务"
+            val resp = post(base, key, body, task = if (tools.isEmpty()) "text" else "chat")
+                ?: return "请求失败：无法连接 AI 服务"
             val message = resp.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
             val toolCalls = message.optJSONArray("tool_calls")
             if (toolCalls != null && toolCalls.length() > 0) {
@@ -238,45 +250,88 @@ object AiClient {
         return answer
     }
 
+    fun formatTrajectory(points: List<DetailPoint>): String {
+        val chronological = TrackingSnapshot.ordered(points).asReversed()
+            .filterNot { TrackingSnapshot.isNoiseTrace(it.context) }
+            .distinctBy { TrackingSnapshot.instant(it.formattedTime.ifBlank { it.time }) to TrackingSnapshot.semanticText(it.context) }
+        val relevant = if (chronological.size <= 16) chronological else chronological.take(2) + chronological.takeLast(14)
+        return relevant.joinToString("\n") { point ->
+            "${point.formattedTime.ifBlank { point.time }} ${point.context.trim()}".trim()
+        }
+    }
+
+    /** Reuse already-fetched traces; prediction never opens a platform app or starts a login. */
+    fun cachedTrajectory(context: Context, item: ExpressItem): String {
+        val points = when (item.source) {
+            "jd" -> Store.jdTraces(context, item.mailNo, done = item.state == 3)
+            "taobao" -> Store.tbTraces(context, item.mailNo, done = item.state == 3)
+            "pdd" -> Store.pddTraces(context, item.mailNo)
+            else -> null
+        }.orEmpty()
+        return formatTrajectory(points + DetailPoint(context = item.latestText, time = item.latestTime, formattedTime = item.latestTime))
+    }
+
+    private val predictionLocks = Array(32) { Mutex() }
+
     suspend fun computeProgress(
         context: Context,
         item: ExpressItem,
         trajectory: String,
         address: String? = null
-    ): Pair<Int, String> {
-        val home = (address ?: Store.addressForItem(context, item)).trim()
-        val destHint = if (home.isNotEmpty()) {
-            "收件终点（用户设置的地址）：$home"
-        } else {
-            "没有用户设置的收件地址。"
-        }
-        val etaHint = if (item.eta.isNotBlank()) "平台预计送达：${item.eta}\n" else ""
-        val stateHint = "当前状态：${item.stateLabel()}（状态码 ${item.stateNum}）\n"
-        val question = "根据轨迹计算这件快递的运输进度百分比（0-100）和预计送达时间。只输出 JSON：" +
-            "{\"progress\": 数字, \"eta\": \"M月d日送达 或 空字符串\"}。\n" +
-            "$etaHint$stateHint" +
-            "注意：只要轨迹显示快件已经开始运输（发往、到达、中转、派送等），progress 就必须明显大于 0；" +
-            "只有尚未发货时才允许 0-10。$destHint\n轨迹：\n$trajectory"
-        val raw = ask(context, listOf(item), question)
-        val json = raw.substringAfter('{', raw).substringBeforeLast('}', raw).let { "{$it}" }
-        return try {
-            val root = JSONObject(json)
-            val rawProgress = root.optInt("progress", -1)
-            val progress = if (rawProgress == 0 && item.stateNum !in 101..103) {
-                -1
-            } else {
-                rawProgress.coerceIn(0, 100)
+    ): TransportPrediction.Result {
+        val lock = predictionLocks[Math.floorMod(item.mailNo.hashCode(), predictionLocks.size)]
+        return lock.withLock {
+            val home = (address ?: Store.addressForItem(context, item)).trim()
+            val at = DeliveryEta.now()
+            val key = Store.aiKey(context)
+            val inputKey = TransportPrediction.key(item, home)
+            val saved = Store.items(context).firstOrNull { it.mailNo == item.mailNo }
+            if (saved?.aiPredictionKey == inputKey && !TransportPrediction.needsRefresh(saved, home, at)) {
+                return@withLock TransportPrediction.Result(saved.aiProgress, saved.aiEta, inputKey, saved.aiPredictionAt)
             }
-            val eta = root.optString("eta").trim()
-            progress to eta
-        } catch (e: Throwable) {
-            -1 to ""
+            if (key.isBlank()) return@withLock TransportPrediction.parse("", item, home, at)
+            val model = Store.aiModel(context)
+            val body = JSONObject().put("model", model).put("temperature", 0.2)
+                .put("messages", JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", TransportPrediction.INSTRUCTIONS))
+                    .put(JSONObject().put("role", "user").put("content", TransportPrediction.prompt(item, trajectory, home, at))))
+            if (!isAudioModel(model)) body.put("reasoning_effort", "low")
+            if (model.contains("omni", ignoreCase = true)) body.put("modalities", JSONArray().put("text"))
+            val response = post(Store.aiBase(context).trimEnd('/'), key, body, task = "eta", taskOnly = true)
+            val raw = response?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty()
+            val result = TransportPrediction.parse(raw, item, home, at)
+            if (result.valid) Store.updateItem(context, item.mailNo) { current ->
+                result.applyTo(current, Store.addressForItem(context, current))
+            }
+            result
         }
     }
 
-    private suspend fun post(base: String, key: String, body: JSONObject): JSONObject? =
+    private fun logPromptCache(task: String, response: JSONObject) {
+        val usage = response.optJSONObject("usage") ?: return
+        val hit = when {
+            usage.has("prompt_cache_hit_tokens") -> usage.optLong("prompt_cache_hit_tokens")
+            usage.optJSONObject("prompt_tokens_details")?.has("cached_tokens") == true ->
+                usage.getJSONObject("prompt_tokens_details").optLong("cached_tokens")
+            usage.optJSONObject("input_tokens_details")?.has("cached_tokens") == true ->
+                usage.getJSONObject("input_tokens_details").optLong("cached_tokens")
+            else -> return
+        }
+        val input = usage.optLong("prompt_tokens", usage.optLong("input_tokens",
+            hit + usage.optLong("prompt_cache_miss_tokens")))
+        if (input > 0) Log.i("AiPromptCache", "task=$task model=${response.optString("model")} hit=$hit input=$input")
+    }
+
+    private suspend fun post(base: String, key: String, body: JSONObject, task: String, taskOnly: Boolean = false): JSONObject? =
         withContext(Dispatchers.IO) {
             try {
+                if (!isAudioModel(body.optString("model"))) {
+                    com.halo.skylark.sdk.HubClient.chatCompletion(body, if(taskOnly) com.halo.skylark.sdk.HubContextMode.TASK_ONLY else com.halo.skylark.sdk.HubContextMode.SHARED)?.let {
+                        logPromptCache(task, it)
+                        return@withContext it
+                    }
+                }
+                require(key.isNotBlank() && key!="skylark-proxy") { "请在本应用配置 AI 接口，或选择跟随云雀" }
                 val builder = Request.Builder()
                     .url("$base/chat/completions")
                     .header("Authorization", "Bearer $key")
@@ -293,19 +348,19 @@ object AiClient {
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("HTTP ${resp.code}: ${text.take(200)}")
                     }
-                    JSONObject(text)
+                    JSONObject(text).also { logPromptCache(task, it) }
                 }
             } catch (e: Throwable) {
                 throw e
             }
         }
 
-    private fun sectionLabelOf(item: ExpressItem): String = when {
-        item.partitionOverride == "delivering" -> "派送中"
-        item.partitionOverride == "shipped" -> "已发货"
-        item.partitionOverride == "notshipped" -> "未发货"
-        item.partitionOverride == "done" -> "完成"
-        item.partitionOverride == "abnormal" -> "异常"
+    private fun sectionLabelOf(item: ExpressItem): String = when (sectionKeyOf(item)) {
+        "delivering" -> if (isAwaitingPickup(item)) "待取件" else "派送中"
+        "shipped" -> "已发货"
+        "notshipped" -> "未发货"
+        "done" -> "完成"
+        "abnormal" -> "异常"
         else -> item.stateLabel()
     }
 }

@@ -1,5 +1,6 @@
 package com.halo.expressassistant
 
+import com.halo.expressassistant.data.arrivalText
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,6 +15,8 @@ import com.halo.expressassistant.ai.AiClient
 import com.halo.expressassistant.data.PendingReport
 import com.halo.expressassistant.data.ReportSchedule
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.isAwaitingPickup
+import com.halo.expressassistant.data.isInTransit
 import com.halo.expressassistant.data.sectionKeyOf
 import com.halo.expressassistant.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -37,19 +40,19 @@ object ReportScheduler {
 
     fun scheduleOne(context: Context, schedule: ReportSchedule, am: AlarmManager? = null) {
         if (!schedule.enabled) return
-        val am = am ?: context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val manager = am ?: context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pi = pendingIntent(context, schedule)
         val trigger = nextTrigger(schedule)
         try {
-            val canExact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+            val canExact = Build.VERSION.SDK_INT < 31 || manager.canScheduleExactAlarms()
             if (canExact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+                manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
             } else {
-                am.setWindow(AlarmManager.RTC_WAKEUP, trigger, 60_000, pi)
+                manager.setWindow(AlarmManager.RTC_WAKEUP, trigger, 60_000, pi)
             }
         } catch (e: Exception) {
             try {
-                am.setWindow(AlarmManager.RTC_WAKEUP, trigger, 60_000, pi)
+                manager.setWindow(AlarmManager.RTC_WAKEUP, trigger, 60_000, pi)
             } catch (ignored: Exception) {
             }
         }
@@ -114,33 +117,39 @@ class ReportReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val scheduleId = intent.getLongExtra("id", 0L)
         Log.d("ExpressReport", "onReceive id=$scheduleId")
+        val pending = goAsync()
+        val appCtx = context.applicationContext
         CoroutineScope(Dispatchers.Main).launch {
-            // 日报前先等所有快递轮询/同步完成（全渠道一次），AI 拿到最新数据后再生成
-            runCatching { com.halo.expressassistant.ui.SyncEngine.sync(context) }
-            val text = generateReport(context)
-            if (text == null) {
-                val schedule = Store.reportSchedules(context).firstOrNull { it.id == scheduleId }
-                if (schedule != null && schedule.repeat != ReportSchedule.REPEAT_ONCE) {
-                    ReportScheduler.scheduleOne(context, schedule)
+            try {
+                // 日报前先等所有快递轮询/同步完成（全渠道一次），AI 拿到最新数据后再生成
+                runCatching { com.halo.expressassistant.ui.SyncEngine.sync(App.topActivity ?: appCtx) }
+                val text = generateReport(appCtx)
+                if (text == null) {
+                    val schedule = Store.reportSchedules(appCtx).firstOrNull { it.id == scheduleId }
+                    if (schedule != null && schedule.repeat != ReportSchedule.REPEAT_ONCE) {
+                        ReportScheduler.scheduleOne(appCtx, schedule)
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            val issue = Store.nextReportIssue(context)
-            Store.savePendingReport(context, PendingReport(System.currentTimeMillis(), text, issue))
-            val schedule = Store.reportSchedules(context).firstOrNull { it.id == scheduleId }
-            Log.d("ExpressReport", "generated fg=${MainActivity.isForeground}")
-            if (MainActivity.isForeground) {
-                MainActivity.onReportReady()
-            } else {
-                notify(context, scheduleId, text)
-            }
-            if (schedule != null && schedule.repeat == ReportSchedule.REPEAT_ONCE) {
-                val schedules = Store.reportSchedules(context).map {
-                    if (it.id == schedule.id) it.copy(enabled = false) else it
+                val issue = Store.nextReportIssue(appCtx)
+                Store.savePendingReport(appCtx, PendingReport(System.currentTimeMillis(), text, issue))
+                val schedule = Store.reportSchedules(appCtx).firstOrNull { it.id == scheduleId }
+                Log.d("ExpressReport", "generated fg=${MainActivity.isForeground}")
+                if (MainActivity.isForeground) {
+                    MainActivity.onReportReady()
+                } else {
+                    notify(appCtx, scheduleId, text)
                 }
-                Store.saveReportSchedules(context, schedules)
-            } else if (schedule != null) {
-                ReportScheduler.scheduleOne(context, schedule)
+                if (schedule != null && schedule.repeat == ReportSchedule.REPEAT_ONCE) {
+                    val schedules = Store.reportSchedules(appCtx).map {
+                        if (it.id == schedule.id) it.copy(enabled = false) else it
+                    }
+                    Store.saveReportSchedules(appCtx, schedules)
+                } else if (schedule != null) {
+                    ReportScheduler.scheduleOne(appCtx, schedule)
+                }
+            } finally {
+                pending.finish()
             }
         }
     }
@@ -149,12 +158,18 @@ class ReportReceiver : BroadcastReceiver() {
         val items = Store.items(context)
         val moving = items.filter { isInTransit(it) }
         if (moving.isEmpty()) return null
+        com.halo.expressassistant.ui.OrderGoodsLookup.backfill(context.applicationContext, moving)
+        val goodsMap = Store.jdGoods(context)
         val fallback = buildString {
             append("今日在途 ${moving.size} 件：\n\n")
             for (item in moving) {
-                val eta = item.eta.ifBlank { item.aiEta }
-                append("- ${item.companyName} ${item.mailNo}：${item.stateLabel()}")
-                if (eta.isNotBlank()) append("，预计 $eta")
+                val goods = goodsMap[item.mailNo]
+                val title = goods?.shortName?.ifBlank { goods.name }.orEmpty().ifBlank { item.companyName }
+                val eta = item.arrivalText()
+                append("- $title ${item.mailNo}：${item.stateLabel()}")
+                if (item.pickupCode.isNotBlank()) append("，取件码 ${item.pickupCode}")
+                else if (isAwaitingPickup(item)) append("，待取件")
+                else if (eta.isNotBlank()) append("，预计 $eta")
                 append("\n  ${item.latestText}\n")
             }
         }
@@ -163,25 +178,22 @@ class ReportReceiver : BroadcastReceiver() {
             val answer = AiClient.ask(
                 context,
                 moving,
-                "现在是晨报时间。请用你自己的文风写一篇完整的、像报纸短讯一样的小早报：" +
-                    "把每件在途快递的当前状态、预计送达，和你的判断（结合发货地、收货地、快递公司、中转耗时、当前位置，" +
-                    "哪件进展顺利、哪件可能延误或值得留意、整体节奏如何）自然融成一体，不要分硬性栏目，" +
-                    "不要使用“在途”“云雀思考”这类小标题，也不要说明本早报的覆盖范围（例如“只报在途快递”之类的话）。" +
-                    "全文保持极简，不要输出 [[card:单号]] 标记或“直通查询”之类的提示，" +
-                    "不重复主界面已有的轨迹原文，不编造未给出的信息。"
+                "根据包裹数据写一段极简晨报点评，概括整体运输节奏、已知的异常或值得关注的变化。" +
+                    "逐件清单会由应用生成，点评不需要重复它。只引用已有事实和 AI 预计送达时间，" +
+                    "已经过时的预计时间不作为新的承诺，缺少预计时间时留空。不要输出小标题、卡片标记或直通查询。"
             )
             val cleaned = answer
                 .replace(Regex("\\[\\[card:[^\\]]+\\]\\]"), "")
                 .replace(Regex("直通查询[:：]?"), "")
                 .trim()
-            if (cleaned.startsWith("出错：") || cleaned.startsWith("请求失败")) fallback else cleaned
-        } catch (e: Throwable) {
+            if (cleaned.isBlank() || cleaned.startsWith("出错：") || cleaned.startsWith("请求失败")) fallback
+            else "$cleaned\n\n$fallback"
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
             fallback
         }
     }
-
-    private fun isInTransit(item: com.halo.expressassistant.data.ExpressItem): Boolean =
-        sectionKeyOf(item) in setOf("delivering", "shipped", "notshipped")
 
     private fun notify(context: Context, scheduleId: Long, text: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -197,8 +209,8 @@ class ReportReceiver : BroadcastReceiver() {
         val inTransit = moving.size
         val delivering = moving.count { it.state == 5 || it.stateName.contains("派送") }
         val etas = moving
-            .filter { it.eta.isNotBlank() }
-            .map { it.eta }
+            .map { it.arrivalText() }
+            .filter { it.isNotBlank() }
             .distinct()
             .take(2)
         val summary = buildString {

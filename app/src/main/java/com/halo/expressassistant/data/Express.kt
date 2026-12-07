@@ -20,7 +20,8 @@ data class BoundAccount(
     val id: String,
     val label: String = "",
     val enabled: Boolean = true,
-    val payload: String = ""
+    val payload: String = "",
+    val sessionExpired: Boolean = false
 )
 
 /** 多地址管理：一条收件地址（label 用于显示，address 为具体地址） */
@@ -47,6 +48,8 @@ data class ExpressItem(
     val queryChannel: String = "",
     val iconUrl: String = "",
     val originalName: String = "",
+    /** Physical carrier explicitly identified by a trace; the platform title may be a proxy. */
+    val carrierName: String = "",
     val eta: String = "",
     val tracked: Boolean = false,
     val notifiedText: String = "",
@@ -56,6 +59,9 @@ data class ExpressItem(
     val aiProgress: Int = -1,
     val aiEta: String = "",
     val aiProgressAt: String = "",
+    /** Input fingerprint and calculation time for hour-level predictions; old data recomputes once. */
+    val aiPredictionKey: String = "",
+    val aiPredictionAt: Long = 0L,
     val jumpLinks: String = "",
     /** 数据来源渠道：xiaomi / jd / taobao / pdd */
     val source: String = "xiaomi",
@@ -85,15 +91,25 @@ data class ExpressItem(
 fun sectionKeyOf(item: ExpressItem): String {
     if (item.partitionOverride.isNotBlank()) return item.partitionOverride
     return when {
-        item.stateNum == 105 || item.stateNum == 106 || item.state == 5 -> "delivering"
-        item.stateNum in 106..107 || item.state == 3 -> "done"
+        item.stateNum == 107 || item.state == 3 -> "done"
         item.stateNum in 108..111 || item.state == 4 -> "abnormal"
-        item.stateNum == 101 || item.stateNum == 103 || item.state == 1 -> "notshipped"
+        item.stateNum == 105 || item.stateNum == 106 || item.state == 5 -> "delivering"
+        item.stateNum == 101 || item.stateNum == 103 || (item.state == 1 && item.stateNum !in setOf(102, 104)) -> "notshipped"
         else -> "shipped"
     }
 }
 
+fun isInTransit(item: ExpressItem): Boolean =
+    sectionKeyOf(item) in setOf("delivering", "shipped", "notshipped")
 
+/** 已投递至快递柜/驿站/代收点、等待用户自提（小米 stateNum=106） */
+fun isAwaitingPickup(item: ExpressItem): Boolean {
+    if (item.state == 3 || item.stateNum == 107 || item.state == 4 || item.stateNum in 108..111) return false
+    if (item.partitionOverride in setOf("done", "abnormal")) return false
+    if (item.stateNum == 106) return true
+    val label = item.stateName
+    return label.contains("待取") || label.contains("快递柜") || label.contains("代收点存放") || label.contains("驿站存放")
+}
 
 fun progressFor(item: ExpressItem): Int = when (item.stateNum) {
     101 -> 5
@@ -118,8 +134,10 @@ fun progressFor(item: ExpressItem): Int = when (item.stateNum) {
  * 一旦已经开始运输（状态码 104 及以上）就视为无效，走重算或默认映射。
  */
 fun displayProgress(item: ExpressItem): Int {
-    if (item.state == 3) return 100 // 已签收：进度即 100%，无需 AI 计算
+    if (item.state == 3 || item.stateNum == 107) return 100 // 已签收：进度即 100%，无需 AI 计算
+    if (isAwaitingPickup(item)) return 95 // 已存放快递柜/驿站，待用户取件
     val p = item.aiProgress
+    if (item.latestTime.isNotBlank() && item.aiProgressAt != item.latestTime) return -1
     if (p < 0) return -1
     if (p == 0 && item.stateNum !in 101..103) return -1
     return p

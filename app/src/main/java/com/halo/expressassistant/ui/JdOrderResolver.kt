@@ -5,22 +5,14 @@ import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.view.MotionEvent
+import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.halo.expressassistant.data.JdGoods
-import com.halo.expressassistant.data.Store
 
-/**
- * 京东商品溯源解析器：用一个隐藏 WebView 加载京东订单中心，
- * 模拟真实触摸事件驱动“搜索我的订单”界面，把物流单号解析成订单商品（名称+图片）。
- *
- * 流程：订单中心 → 点搜索条 → 输入单号 → 点搜索 → 从 DOM 抓商品名/图 → 回调。
- * 不依赖 adb / root，事件经 WebView.dispatchTouchEvent 以真实触摸管道注入页面。
- */
+/** Read a product from the authenticated JD order search after verifying the result's identifier. */
 object JdOrderResolver {
 
     private const val TAG = "JdResolver"
@@ -30,6 +22,7 @@ object JdOrderResolver {
         val act: Activity,
         val cookies: String,
         val mailNo: String,
+        val orderNumber: Boolean,
         val cb: (JdGoods?) -> Unit
     )
 
@@ -40,26 +33,28 @@ object JdOrderResolver {
     private var searchScraped = false
     private val queue = ArrayDeque<QEntry>()
 
-    fun resolve(act: Activity, mailNo: String, callback: (JdGoods?) -> Unit) =
-        resolveWith(act, Store.jdCookies(act), mailNo, callback)
-
-    /** 多源绑定：按指定京东账号凭证解析商品 */
-    fun resolveWith(act: Activity, jdCookies: String, mailNo: String, callback: (JdGoods?) -> Unit) {
+    fun resolveWith(act: Activity, jdCookies: String, mailNo: String, orderNumber: Boolean, callback: (JdGoods?) -> Unit) {
         handler.post {
-            queue.addLast(QEntry(act, jdCookies, mailNo, callback))
+            queue.add(QEntry(act, jdCookies, mailNo, orderNumber, callback))
             next()
         }
     }
 
     private fun next() {
         if (busy || queue.isEmpty()) return
-        val e = queue.removeFirst()
+        val e = queue.removeAt(0)
         busy = true
-        start(e.act, e.cookies, e.mailNo, e.cb)
+        start(e.act, e.cookies, e.mailNo, e.orderNumber, e.cb)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun start(act: Activity, jdCookies: String, mailNo: String, cb: (JdGoods?) -> Unit) {
+    private fun start(act: Activity, jdCookies: String, mailNo: String, orderNumber: Boolean, cb: (JdGoods?) -> Unit) {
+        if (act.isFinishing || act.isDestroyed) {
+            busy = false
+            cb(null)
+            next()
+            return
+        }
         val w = WebView(act)
         web = w
         WebView.setWebContentsDebuggingEnabled(true)
@@ -98,32 +93,39 @@ object JdOrderResolver {
         } catch (e: Throwable) {
             Log.w(TAG, "attach fail: $e")
         }
-        handler.postDelayed({ w.requestFocus() }, 500)
+
         w.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
-                Log.i(TAG, "page: $url")
-                if (url.contains("orderType=search")) {
+                if (web !== w) return
+                val page = Uri.parse(url)
+                if (page.host == "plogin.m.jd.com") {
+                    finish(cb, null)
+                    return
+                }
+                if (page.host in setOf("trade.m.jd.com", "o.m.jd.com") && page.getQueryParameter("orderType") == "search") {
                     if (searchScraped) return
                     searchScraped = true
-                    handler.postDelayed({ scrapeResult(view, mailNo, cb) }, 4000)
+                    handler.postDelayed({ if (web === w) scrapeResult(view, mailNo, orderNumber, cb) }, 3000)
                     return
                 }
                 if (started) return
-                if (url.contains("orderlist_jdm.shtml")) {
+                val orderList = page.host in setOf("wqs.jd.com", "trade.m.jd.com", "o.m.jd.com") &&
+                    (page.path.orEmpty().contains("/orderlist") || page.path == "/list")
+                if (orderList) {
                     started = true
                     // 直接导航到搜索页，用 URL 参数带单号，跳过输入框交互
                     handler.postDelayed({
-                        val searchUrl = "https://trade.m.jd.com/order/orderlist_jdm.shtml?orderType=search&searchKey=$mailNo&sceneval="
-                        Log.i(TAG, "goto search: $searchUrl")
-                        view.loadUrl(searchUrl)
+                        val searchUrl = "https://trade.m.jd.com/order/orderlist_jdm.shtml?orderType=search&searchKey=${Uri.encode(mailNo)}&sceneval="
+                        if (web === w) view.loadUrl(searchUrl)
                     }, 1500)
                 }
             }
         }
         w.loadUrl(ORDER_CENTER)
+        handler.postDelayed({ if (web === w) finish(cb, null) }, 12_000)
     }
 
-    private fun scrapeResult(w: WebView, mailNo: String, cb: (JdGoods?) -> Unit) {
+    private fun scrapeResult(w: WebView, mailNo: String, orderNumber: Boolean, cb: (JdGoods?) -> Unit) {
         w.evaluateJavascript(
             """(function(){
                 var imgs=[].slice.call(document.querySelectorAll('img')).map(function(i){return i.src;}).filter(function(s){return s.indexOf('360buyimg')>=0;});
@@ -131,9 +133,7 @@ object JdOrderResolver {
                 return JSON.stringify({url:location.href,imgs:imgs,lines:lines});
             })()"""
         ) { value ->
-            Log.i(TAG, "scrape: ${value.take(200)}")
-            val goods = parseGoods(value, mailNo)
-            finish(cb, goods)
+            if (web === w) finish(cb, parseGoods(value, mailNo, orderNumber))
         }
     }
 
@@ -146,11 +146,11 @@ object JdOrderResolver {
         return s
     }
 
-    private fun parseGoods(raw: String, mailNo: String): JdGoods? {
+    private fun parseGoods(raw: String, mailNo: String, orderNumber: Boolean): JdGoods? {
         return try {
             val root = org.json.JSONObject(jsJson(raw))
             val url = root.optString("url")
-            if (!url.contains(mailNo)) return null
+            if (Uri.parse(url).getQueryParameter("searchKey") != mailNo) return null
             val lines = root.optJSONArray("lines") ?: return null
             val imgs = root.optJSONArray("imgs") ?: return null
             // 第一张订单卡：以第一个“实付”行为界，卡内最长行为商品名，xN 为数量
@@ -162,6 +162,9 @@ object JdOrderResolver {
                 }
             }
             if (priceIdx < 0) return null
+            val label = if (orderNumber) "订单(?:编号|号)" else "(?:运单|物流单|快递单)(?:编号|号)?"
+            val identifier = Regex("$label\\s*[:：]?\\s*${Regex.escape(mailNo)}(?![a-zA-Z0-9])", RegexOption.IGNORE_CASE)
+            if ((0..priceIdx).none { identifier.containsMatchIn(lines.optString(it)) }) return null
             var name = ""
             var count = ""
             for (i in 0..priceIdx) {
@@ -171,7 +174,8 @@ object JdOrderResolver {
                     continue
                 }
                 if (line.length in 6..120 && line.length > name.length &&
-                    !line.contains("实付") && !line.contains("¥") && !line.contains("￥")
+                    !line.contains(mailNo, ignoreCase = true) && !line.contains("实付") &&
+                    !line.contains("¥") && !line.contains("￥")
                 ) {
                     name = line
                 }
@@ -192,19 +196,18 @@ object JdOrderResolver {
 
 
     private fun finish(cb: (JdGoods?) -> Unit, goods: JdGoods?) {
-        handler.postDelayed({
-            try {
-                web?.let { (it.parent as? ViewGroup)?.removeView(it) }
-                web?.destroy()
-            } catch (e: Throwable) {
-                Log.w(TAG, "cleanup fail: $e")
-            }
-            web = null
-            busy = false
-            started = false
-            searchScraped = false
-            cb(goods)
-            next()
-        }, 300)
+        val closed = web ?: return
+        web = null
+        try {
+            (closed.parent as? ViewGroup)?.removeView(closed)
+            closed.destroy()
+        } catch (e: Exception) {
+            Log.w(TAG, "WebView cleanup failed", e)
+        }
+        busy = false
+        started = false
+        searchScraped = false
+        cb(goods)
+        next()
     }
 }

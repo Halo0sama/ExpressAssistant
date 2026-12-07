@@ -32,7 +32,7 @@ object PddTraceBackfill {
         lastRunAt.set(now)
         scope.launch {
             try {
-                val accounts = Store.accounts(act, Store.CH_PDD).filter { it.enabled }
+                val accounts = Store.accounts(act, Store.CH_PDD).filter { it.enabled && !it.sessionExpired }
                 if (accounts.isEmpty()) return@launch
                 val items = Store.items(act).filter { it.source == "pdd" }
                 if (items.isEmpty()) return@launch
@@ -65,7 +65,7 @@ object PddTraceBackfill {
                 var fail = 0
                 for (item in need) {
                     val account = Store.accountForItem(act, item)
-                    if (account == null) {
+                    if (account?.sessionExpired != false) {
                         fail++
                         continue
                     }

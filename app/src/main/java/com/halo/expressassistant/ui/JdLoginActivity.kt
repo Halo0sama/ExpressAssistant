@@ -9,7 +9,6 @@ import android.os.Looper
 import android.text.method.ScrollingMovementMethod
 import android.util.Log
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -31,6 +30,7 @@ class JdLoginActivity : Activity() {
     }
 
     private var web: WebView? = null
+    private lateinit var browser: OrderLoginBrowser
     private lateinit var output: TextView
     private var working = false
     private var pollHandler: Handler? = null
@@ -39,7 +39,7 @@ class JdLoginActivity : Activity() {
         override fun run() {
             val h = pollHandler ?: return
             if (working || isFinishing) return
-            val cookies = CookieManager.getInstance().getCookie("https://www.jd.com") ?: ""
+            val cookies = browser.cookies.getCookie("https://www.jd.com") ?: ""
             val map = parseCookies(cookies)
             val hasKey = !map["pt_key"].isNullOrBlank() && !map["pt_pin"].isNullOrBlank()
             if (hasKey) {
@@ -83,44 +83,22 @@ class JdLoginActivity : Activity() {
         s.useWideViewPort = true
         s.loadWithOverviewMode = true
 
-        // 统一根治：登录页打开即清全部 WebView Cookie（域级 cookie 按 host expire 删不掉，必须 removeAllCookies）
-        {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            Log.i(TAG, "jd login opened -> removed all webview cookies")
-        }
+        // 仅清理京东域 Cookie（不调用 removeAllCookies，避免误伤淘宝/拼多多会话）
         s.userAgentString = "Mozilla/5.0 (Linux; Android 16; 25102RKBEC Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(w, true)
-        // 清除旧的京东会话 cookie，强制走真实登录流程（否则会复用已失效的旧会话）
-        for (host in listOf("https://www.jd.com", "https://trade.m.jd.com",
-            "https://wqs.jd.com", "https://api.m.jd.com", "https://plogin.m.jd.com",
-            "https://m.jd.com", "https://my.m.jd.com")) {
-            val old = cm.getCookie(host)
-            if (!old.isNullOrBlank()) {
-                for (part in old.split(";")) {
-                    val key = part.trim().split("=", limit = 2)[0]
-                    if (key.isNotBlank()) {
-                        cm.setCookie(host, "$key=; Max-Age=0")
-                    }
-                }
-            }
-        }
-        cm.flush()
-
+        browser = OrderLoginBrowser(w, "jd", ".jd.com",
+            listOf("https://www.jd.com", "https://trade.m.jd.com", "https://plogin.m.jd.com"),
+            listOf("pt_key", "pt_pin"))
         w.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
-                append("页面: $url\n")
-                Log.i(TAG, "page: $url")
-                logCookieKeys()
+                val page = android.net.Uri.parse(url)
+                Log.i(TAG, "page host=${page.host} path=${page.path}")
             }
         }
         w.webChromeClient = object : WebChromeClient() {}
 
         pollHandler = Handler(Looper.getMainLooper()).also { it.postDelayed(pollRunnable, 2000) }
-        w.loadUrl(LOGIN_URL)
+        browser.open(w, LOGIN_URL)
     }
 
     private fun tryLogin(cookies: String) {
@@ -128,6 +106,7 @@ class JdLoginActivity : Activity() {
         working = true
         Log.i(TAG, "tryLogin with cookie keys: " + parseCookies(cookies).keys.joinToString(","))
         // 多源绑定：每次登录 = 追加一个可绑定的账号
+        browser.cookies.flush()
         Store.addJdAccount(this, cookies)
         runOnUiThread {
             Toast.makeText(this, "京东登录成功，已绑定新账号", Toast.LENGTH_LONG).show()
@@ -143,18 +122,6 @@ class JdLoginActivity : Activity() {
             if (kv.size == 2) map[kv[0]] = kv[1]
         }
         return map
-    }
-
-    private fun logCookieKeys() {
-        val cookies = CookieManager.getInstance().getCookie("https://www.jd.com") ?: ""
-        val sb = StringBuilder("cookie keys:")
-        for (part in cookies.split(";")) {
-            val k = part.trim().split("=", limit = 2)[0]
-            if (k.isNotEmpty()) {
-                sb.append(' ').append(k).append(if (k == "pt_key") "(len)" else "")
-            }
-        }
-        Log.i(TAG, sb.toString())
     }
 
     private fun append(s: String) {

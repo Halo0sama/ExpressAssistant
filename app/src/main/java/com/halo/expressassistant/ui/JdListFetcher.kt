@@ -10,13 +10,15 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.halo.expressassistant.api.EtaParser
+import com.halo.expressassistant.api.PlatformSessionExpired
+import com.halo.expressassistant.data.PddSession
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.JdGoods
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.TrackingSnapshot
 import org.json.JSONObject
 
 /**
@@ -66,26 +68,8 @@ object JdListFetcher {
     """
 
     private val handler = Handler(Looper.getMainLooper())
-    private val interceptClient = okhttp3.OkHttpClient.Builder().build()
-    private var scrollStarted = false
-    private var challengeShown = false
-
-    private fun tapAt(w: WebView, cssX: Float, cssY: Float) {
-        val density = w.resources.displayMetrics.density
-        val x = cssX * density
-        val y = cssY * density
-        val downTime = android.os.SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-        val up = MotionEvent.obtain(downTime, downTime + 60, MotionEvent.ACTION_UP, x, y, 0)
-        try {
-            w.dispatchTouchEvent(down)
-            w.dispatchTouchEvent(up)
-        } finally {
-            down.recycle()
-            up.recycle()
-        }
-    }
-
+    private val jdHosts = listOf(ORDER_CENTER, "https://www.jd.com", "https://wqs.jd.com",
+        "https://api.m.jd.com", "https://plogin.m.jd.com")
     fun fetch(
         act: Context,
         onDone: (List<ExpressItem>?, Map<String, JdGoods>, String?) -> Unit
@@ -96,8 +80,14 @@ object JdListFetcher {
         act: Context,
         account: com.halo.expressassistant.data.BoundAccount?,
         onDone: (List<ExpressItem>?, Map<String, JdGoods>, String?) -> Unit
-    ) {
-        handler.post { start(act, account, onDone) }
+    ): () -> Unit {
+        var cancel: (() -> Unit)? = null
+        val begin = Runnable { cancel = start(act, account, onDone) }
+        handler.post(begin)
+        return {
+            handler.removeCallbacks(begin)
+            handler.post { cancel?.invoke() }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -105,9 +95,18 @@ object JdListFetcher {
         act: Context,
         account: com.halo.expressassistant.data.BoundAccount?,
         onDone: (List<ExpressItem>?, Map<String, JdGoods>, String?) -> Unit
-    ) {
+    ): () -> Unit {
+        if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            onDone(null, emptyMap(), "京东订单同步需要更新系统 WebView")
+            return {}
+        }
+        if (act is Activity && (act.isFinishing || act.isDestroyed)) {
+            onDone(null, emptyMap(), "京东同步窗口已关闭")
+            return {}
+        }
         val captures = ArrayList<String>()
         var finished = false
+        var scrollStarted = false
         val w = WebView(act)
         WebView.setWebContentsDebuggingEnabled(true)
         w.setBackgroundColor(0x00000000)
@@ -125,14 +124,24 @@ object JdListFetcher {
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(w, true)
         val jdCookies = account?.let { Store.cookieOf(it.payload) } ?: Store.jdCookies(act)
-        for (part in jdCookies.split(";")) {
-            val kv = part.trim().split("=", limit = 2)
-            if (kv.size == 2 && kv[0].isNotBlank()) {
-                cm.setCookie("https://www.jd.com", "${kv[0]}=${kv[1]}")
-                cm.setCookie("https://wqs.jd.com", "${kv[0]}=${kv[1]}")
-                cm.setCookie("https://trade.m.jd.com", "${kv[0]}=${kv[1]}")
-                cm.setCookie("https://api.m.jd.com", "${kv[0]}=${kv[1]}")
-                cm.setCookie("https://jingfen.jd.com", "${kv[0]}=${kv[1]}")
+        val stored = PddSession.cookies(jdCookies)
+        val pin = stored["pt_pin"]
+        val live = PddSession.cookies(cm.getCookie(ORDER_CENTER).orEmpty())
+        val storedKey = stored["pt_key"]
+        val liveKey = live["pt_key"]
+        if (!pin.isNullOrBlank() && !storedKey.isNullOrBlank() && (live["pt_pin"] != pin || liveKey != storedKey)) {
+            // Use the same domain for both auth cookies to avoid sending stale duplicates.
+            for (host in jdHosts) {
+                for (key in listOf("pt_key", "pt_pin")) {
+                    cm.setCookie(host, "$key=; Max-Age=0; Path=/")
+                }
+            }
+            for ((key, value) in stored) {
+                if (key in setOf("pt_key", "pt_pin")) {
+                    cm.setCookie(ORDER_CENTER, "$key=$value; Domain=.jd.com; Path=/; Secure")
+                } else if (key !in live || live["pt_pin"] != pin) {
+                    cm.setCookie(ORDER_CENTER, "$key=$value; Path=/; Secure")
+                }
             }
         }
         cm.flush()
@@ -143,111 +152,58 @@ object JdListFetcher {
             Log.w(TAG, "attach fail: $e")
         }
 
-        fun finish(result: List<ExpressItem>?, err: String?) {
+        fun finish(result: List<ExpressItem>?, error: String?, cancelled: Boolean = false) {
             if (finished) return
             finished = true
-            scrollStarted = false
-            challengeShown = false
-            handler.postDelayed({
-                try {
-                    (w.parent as? ViewGroup)?.removeView(w)
-                    w.destroy()
-                } catch (e: Throwable) {
-                    Log.w(TAG, "cleanup fail: $e")
+            val (items, goods) = convert(captures, account)
+            if (!cancelled && captures.isNotEmpty() && error != PlatformSessionExpired.MESSAGE && account != null) {
+                val fresh = PddSession.cookies(cm.getCookie(ORDER_CENTER).orEmpty())
+                if (pin != null && fresh["pt_pin"] == pin && !fresh["pt_key"].isNullOrBlank()) {
+                    val cookie = (stored + fresh).entries.joinToString("; ") { "${it.key}=${it.value}" }
+                    Store.recordAccountSession(act, Store.CH_JD, account, expired = false, freshCookies = cookie)
+                    cm.flush()
                 }
-                val (items, goods) = convert(captures, account)
-                onDone(result ?: items, goods, err)
-            }, 200)
-        }
-
-        /** 汇总京东主要域 Cookie（用于验证完成后回存，防每次刷新都脱线） */
-        fun collectJdCookies(): String {
-            val sb = StringBuilder()
-            for (host in listOf(
-                "https://www.jd.com", "https://wqs.jd.com", "https://trade.m.jd.com",
-                "https://api.m.jd.com", "https://jingfen.jd.com", "https://plogin.m.jd.com"
-            )) {
-                val c = CookieManager.getInstance().getCookie(host) ?: continue
-                if (sb.isNotEmpty()) sb.append("; ")
-                sb.append(c)
             }
-            return sb.toString()
+            (w.parent as? ViewGroup)?.removeView(w)
+            w.destroy()
+            if (!cancelled) onDone(result ?: items, goods, error)
         }
 
-        fun saveCookies(cookies: String) {
-            try {
-                // 防降级覆盖：账号 payload 里有登录态（pt_key）而本次收集到的没有（匿名会话），
-                // 不能用匿名集把登录 Cookie 冲掉（曾把 11.5KB 登录集缩水成 2.5KB 导致抓取失效）
-                if (account != null) {
-                    val old = Store.cookieOf(account.payload)
-                    if (old.contains("pt_key=") && !cookies.contains("pt_key=")) {
-                        Log.i(TAG, "skip anon overwrite: keep login payload (${old.length})")
-                        return
-                    }
-                    Store.updateAccount(act, Store.CH_JD, account.copy(payload = Store.cookiePayload(cookies)))
-                } else {
-                    Store.saveJdCookies(act, cookies)
-                }
-                Log.i(TAG, "jd cookies refreshed (len=${cookies.length})")
-            } catch (e: Throwable) {
-                Log.w(TAG, "save cookies fail: $e")
-            }
-        }
-
-        w.webViewClient = object : WebViewClient() {            override fun onPageFinished(view: WebView, url: String) {
-                Log.i(TAG, "page: $url")
-                if (url.contains("plogin") || url.contains("nopasswordcmcc")) {
-                    // 京东安全验证页：保持隐藏 WebView 静默等待（不弹窗打扰）；
-                    // 页面内登录/一键登录完成后会继续跳回 orderlist_jdm，验证后回存新 Cookie 防再次脱线
-                    Log.i(TAG, "login challenge (silent) -> wait page continue")
+        w.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String) {
+                if (finished) return
+                val uri = android.net.Uri.parse(url)
+                Log.i(TAG, "page host=${uri.host} path=${uri.path}")
+                if (uri.host == "plogin.m.jd.com" || uri.path.orEmpty().contains("nopasswordcmcc")) {
+                    // A login redirect can briefly pass through passport while a valid session resumes.
                     handler.postDelayed({
-                        if (!finished) {
-                            val cookies = collectJdCookies()
-                            if (cookies.isNotBlank()) saveCookies(cookies)
-                        }
-                    }, 2500)
-                    // 兜底：静默等待较久仍无数据 → 一次性提示（持久化 6 小时节流 + 仅当本地确有京东旧数据；
-                    // 局部变量节流跨同步无效，会话真失效时每次刷新/后台轮询都弹）
-                    handler.postDelayed({
-                        if (!finished && captures.isEmpty()) {
-                            val now = System.currentTimeMillis()
-                            if (now - Store.jdLoginHintAt(act) > 6 * 60 * 60 * 1000L &&
-                                Store.items(act).any { it.source == "jd" }
-                            ) {
-                                Store.setJdLoginHintAt(act, now)
-                                android.widget.Toast.makeText(
-                                    act,
-                                    "京东 H5 登录态已失效：本次保留旧数据；如需更新，请到 设置→京东登录 重新绑定",
-                                    android.widget.Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }, 8000)
+                        if (!finished && w.url == url) finish(null, PlatformSessionExpired.MESSAGE)
+                    }, 2_000)
                     return
                 }
-                if (url.contains("orderlist_jdm.shtml") && !url.contains("orderType=search")) {
-                    // 回到订单页（验证完成/直接进入）：回存最新 Cookie
-                    val cookies = collectJdCookies()
-                    if (cookies.isNotBlank()) saveCookies(cookies)
+                val orderPage = (uri.host == "trade.m.jd.com" && uri.path.orEmpty().endsWith("orderlist_jdm.shtml")) ||
+                    (uri.host == "o.m.jd.com" && uri.path.orEmpty().startsWith("/list"))
+                if (orderPage && uri.getQueryParameter("orderType") != "search" && !scrollStarted) {
+                    scrollStarted = true
                     handler.postDelayed({
-                        scrollAndCollect(w, captures, account, ::finish)
-                    }, 4000)
+                        if (!finished) scrollAndCollect(w, captures, account, { finished }) { items, error ->
+                            finish(items, error)
+                        }
+                    }, 1_000)
                 }
             }
 
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                val u = request.url.toString()
-                if (u.contains("api.m.jd.com") && u.contains("order_list_m")) {
-                    Log.i(TAG, "REQ order_list_m (passthrough)")
-                    return null
-                }
-                return null
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError
+            ) {
+                if (request.isForMainFrame) finish(null, "京东网页加载失败")
             }
+
         }
         // JS 级捕获钩子：改写 JSONP 回调，不动网络层
         androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
             w, HOOK_JS,
-            setOf("https://trade.m.jd.com", "https://wqs.jd.com")
+            setOf("https://trade.m.jd.com", "https://wqs.jd.com", "https://o.m.jd.com")
         )
         w.loadUrl(ORDER_CENTER)
         // 兜底超时
@@ -256,50 +212,46 @@ object JdListFetcher {
                 Log.w(TAG, "timeout, finalize with ${captures.size} captures")
                 finish(null, "京东列表超时（已用部分数据）")
             }
-        }, 60000)
+        }, 35_000)
+        return { finish(null, null, cancelled = true) }
     }
 
     private fun scrollAndCollect(
         w: WebView,
         captures: ArrayList<String>,
         account: com.halo.expressassistant.data.BoundAccount?,
+        finished: () -> Boolean,
         finish: (List<ExpressItem>?, String?) -> Unit
     ) {
-        if (scrollStarted) return
-        scrollStarted = true
         var rounds = 0
+        var idleRounds = 0
         val runnable = object : Runnable {
             override fun run() {
+                if (finished()) return
                 rounds++
-                // 从 window.name（跨导航存活）读取捕获的响应
-                w.evaluateJavascript(
-                    "(function(){return window.name?window.name:'[]';})()"
-                ) { v ->
-                    try {
-                        val arr = org.json.JSONArray(
-                            v.trim().removeSurrounding("\"").replace("\\\"", "\"").replace("\\\\", "\\")
-                        )
-                        synchronized(captures) {
-                            for (i in 0 until arr.length()) {
-                                val s = arr.getString(i)
-                                if (s.contains("orderList") && captures.none { it == s }) {
-                                    captures.add(s)
-                                }
-                            }
+                w.evaluateJavascript("(window.name || '[]')") { value ->
+                    if (finished()) return@evaluateJavascript
+                    val size = captures.size
+                    runCatching {
+                        val arr = org.json.JSONArray(org.json.JSONTokener(value).nextValue() as String)
+                        for (i in 0 until arr.length()) {
+                            val body = arr.getString(i)
+                            val orders = JSONObject(body).optJSONObject("body")?.optJSONArray("orderList")
+                            if (orders != null && body !in captures) captures.add(body)
                         }
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "js capture poll fail: $e")
+                    }
+                    idleRounds = if (size == captures.size) idleRounds + 1 else 0
+                    val (orders, _) = convert(captures, account)
+                    val total = totalNum(captures)
+                    val complete = captures.isNotEmpty() && (total == 0 || orders.size >= total || idleRounds >= 3)
+                    if (complete || rounds >= 12 || (captures.isEmpty() && rounds >= 5)) {
+                        val error = if (captures.isEmpty()) "京东订单页未返回数据" else null
+                        finish(orders, error)
+                    } else {
+                        swipeUp(w)
+                        handler.postDelayed(this, 1_900)
                     }
                 }
-                val (orders, _) = convert(captures, account)
-                val total = totalNum(captures)
-                Log.i(TAG, "round=$rounds orders=${orders.size} total=$total captures=${captures.size}")
-                if ((total > 0 && orders.size >= total) || rounds > 14) {
-                    finish(orders, null)
-                    return
-                }
-                swipeUp(w)
-                handler.postDelayed(this, 3000)
             }
         }
         handler.post(runnable)
@@ -372,18 +324,29 @@ object JdListFetcher {
                                     "&skuid=$skuId&shopid=$shopId&source=m_inner_orderList.track_orderTrack"
                         }
                         val latestTime = prog?.optString("tip") ?: ""
+                        val awaitingPickup = !statusName.contains("完成") && !statusName.contains("签收") &&
+                            (latestText.contains("暂存") || latestText.contains("快递柜") || latestText.contains("代收点") ||
+                                latestText.contains("自提柜") || latestText.contains("待取"))
+                        val outForDelivery = !statusName.contains("完成") && !statusName.contains("签收") &&
+                            (latestText.contains("派送") || latestText.contains("派件") || latestText.contains("配送途中") ||
+                                latestText.contains("正在为您") || latestText.contains("配送员"))
                         val state = when {
                             statusName.contains("完成") || statusName.contains("签收") -> 3
-                            statusName.contains("待收货") || statusName.contains("等待收货") -> 5
+                            awaitingPickup || outForDelivery -> 5
                             statusName.contains("待发货") || statusName.contains("出库") -> 1
                             else -> 0
                         }
-                        val stateNum = when (state) {
-                            3 -> 107
-                            5 -> 105
-                            1 -> 103
-                            else -> 105
+                        val stateNum = when {
+                            state == 3 -> 107
+                            awaitingPickup -> 106
+                            state == 5 -> 105
+                            state == 1 -> 103
+                            else -> 104
                         }
+                        val waybill = sequenceOf(prog, o).filterNotNull()
+                            .flatMap { fields -> sequenceOf("waybillNo", "waybillCode", "mailNo", "trackingNo").map(fields::optString) }
+                            .firstOrNull { it.matches(Regex("[A-Za-z0-9]{8,40}")) }
+                        val mailNo = waybill ?: orderId
                         val item = ExpressItem(
                             id = orderId,
                             companyCode = "JDKD",
@@ -395,21 +358,26 @@ object JdListFetcher {
                             stateName = statusName,
                             provider = "JingDong",
                             stateNum = stateNum,
+                            carrierName = TrackingSnapshot.carrierFromText(latestText),
+                            eta = EtaParser.extract(latestText),
                             queryChannel = trackLink,
                             source = "jd",
                             accountId = account?.id ?: "",
                             accountLabel = account?.label ?: ""
                         )
                         byId[orderId] = item
-                        val wares = o.optJSONArray("wareInfoList")
-                        if (wares != null && wares.length() > 0) {
-                            val w0 = wares.getJSONObject(0)
-                            goodsMap[orderId] = JdGoods(
-                                name = w0.optString("wareName"),
-                                imageUrl = w0.optString("imageUrl"),
-                                count = "x" + w0.optInt("num", 1)
-                            )
-                        }
+                        val wares = o.optJSONArray("wareInfoList") ?: continue
+                        val named = (0 until wares.length()).asSequence().mapNotNull(wares::optJSONObject)
+                            .firstOrNull { (it.opt("wareName") as? String)?.isNotBlank() == true } ?: continue
+                        val image = (named.opt("imageUrl") as? String).orEmpty()
+                        val goods = JdGoods(
+                            name = named.getString("wareName").trim(),
+                            imageUrl = if (image.startsWith("//")) "https:$image" else image,
+                            count = "x" + named.optInt("num", 1)
+                        )
+                        goodsMap[orderId] = goods
+                        // A physical waybill from an order with several items may only cover part of the order.
+                        if (wares.length() == 1) goodsMap[mailNo] = goods
                     }
                 }
             }

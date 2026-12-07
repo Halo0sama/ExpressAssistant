@@ -122,12 +122,7 @@ object KuaiDi100 {
             val expTime = last["expTime"]?.jsonPrimitive?.content
                 ?: root["expTime"]?.jsonPrimitive?.content
             val eta = if (!expTime.isNullOrBlank()) {
-                try {
-                    val date = expTime.trim().split(" ")[0].split("-")
-                    if (date.size == 3) "${date[1].toInt()}月${date[2].toInt()}日" else EtaParser.extract(expTime)
-                } catch (e: Throwable) {
-                    EtaParser.extract(expTime)
-                }
+                com.halo.expressassistant.data.DeliveryEta.parse(expTime)?.storage() ?: EtaParser.extract(expTime)
             } else {
                 ""
             }

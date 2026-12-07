@@ -1,5 +1,10 @@
 # 云雀 · 快递助手 — 桌面小组件（AppWidget）全事记
 
+## 小时级预计送达时间
+
+当前时间行使用 `DeliveryEta.compact`，保留小时（如 `10/22 18时`），不再把 ETA 正则截成月日。预计到达使用 AI 给出的小时。完整选择与缓存规则见 [ETA_PREDICTION.md](ETA_PREDICTION.md)。下文早期调优记录中的“只取 X月X日/截前7字”属于旧行为。
+
+
 > 本文档覆盖小组件**全部事宜**：用户功能、实现原理、渲染引擎、刷新链路、主题联动、交互、设置、已知局限、
 > 两轮 HyperOS 4.0 排障实录（含证据链）、验证工具箱、文件清单。
 > 核心代码：`widget/ExpressWidgetProvider.kt`；配置：`res/xml/express_widget_info.xml`；布局：`res/layout/widget_express_*`（5 个）。

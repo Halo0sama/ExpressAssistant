@@ -16,6 +16,7 @@ import com.halo.expressassistant.data.DetailPoint
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.JdGoods
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.TrackingSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -37,26 +38,6 @@ object PddTraceFetcher {
     // 拼多多 H5 订单详情页（order_link_url 实测为 order.html?order_sn=…；物流/运单号/轨迹在该页接口里）
     private const val TRACE_PAGE = "https://mobile.yangkeduo.com/order.html?order_sn="
 
-    private val TIME_KEYS = setOf(
-        "time", "create_time", "update_time", "logistics_time", "tracking_time",
-        "subtitle", "format_time", "formatTime", "gmt_create"
-    )
-    private val DESC_KEYS = setOf(
-        "desc", "description", "context", "status_desc", "statusDesc", "text",
-        "content", "track_desc", "logistics_desc", "logistics_status_desc",
-        "sub_desc", "title"
-    )
-
-    private val GOODS_NAME_KEYS = setOf(
-        "goods_name", "goodsName", "goods_title", "goods_brief", "product_name",
-        "item_name", "sku_name", "goods_name_text"
-    )
-    private val GOODS_PIC_KEYS = setOf(
-        "goods_image_url", "goodsImageUrl", "image_url", "thumbnail", "pic", "image",
-        "goods_img", "goods_thumb_url"
-    )
-    private val GOODS_NUM_KEYS = setOf("goods_num", "goodsCount", "quantity", "num", "count")
-
     private val handler = Handler(Looper.getMainLooper())
 
     data class TraceResult(val points: List<DetailPoint>, val goods: JdGoods?)
@@ -67,11 +48,11 @@ object PddTraceFetcher {
 
     /** 多源绑定：按指定拼多多账号凭证；silent=true 用于后台补抓（永不显示 WebView） */
     suspend fun fetchWith(act: Activity, item: ExpressItem, pddCookies: String, silent: Boolean = false): List<DetailPoint>? =
-        run(act, orderIdOf(item), pddCookies, silent)?.points
+        run(act, item, pddCookies)?.points
 
     /** 完整结果（轨迹 + 商品，供详情页统一更新） */
     suspend fun fetchResult(act: Activity, item: ExpressItem): TraceResult? =
-        run(act, orderIdOf(item), Store.pddCookies(act), false)
+        run(act, item, Store.pddCookies(act))
 
     /** 商品扫码解析（详情页「获取商品信息」按钮）——旧接口 */
     suspend fun resolveGoods(act: Activity, item: ExpressItem): JdGoods? =
@@ -79,7 +60,7 @@ object PddTraceFetcher {
 
     /** 多源绑定：按指定拼多多账号凭证解析商品 */
     suspend fun resolveGoodsWith(act: Activity, item: ExpressItem, pddCookies: String): JdGoods? =
-        run(act, orderIdOf(item), pddCookies, false)?.goods
+        run(act, item, pddCookies, goodsOnly = true)?.goods
 
     private fun orderIdOf(item: ExpressItem): String = item.queryChannel.ifBlank { item.mailNo }
 
@@ -90,20 +71,19 @@ object PddTraceFetcher {
     fun applyTraceToItem(act: Activity, item: ExpressItem, points: List<DetailPoint>, done: Boolean = item.state == 3) {
         if (points.isEmpty()) return
         Store.savePddTrace(act, item.mailNo, points, done)
-        val last = points.last()
-        val code = runCatching { GoodsPresentation.pickupCodeFrom(last.context) }.getOrNull()
-        val items = Store.items(act).map {
-            if (it.mailNo == item.mailNo && it.source == "pdd") {
-                it.copy(
-                    latestText = last.context.take(220).ifBlank { it.latestText },
-                    latestTime = last.time.ifBlank { it.latestTime },
-                    pickupCode = it.pickupCode.ifBlank { code ?: it.pickupCode }
-                )
-            } else {
-                it
-            }
+        val latest = TrackingSnapshot.latest(points) ?: points.last()
+        val code = runCatching { GoodsPresentation.pickupCodeFromParts(points.map { it.context }) }.getOrNull()
+        val carrier = TrackingSnapshot.carrierName(points)
+        val eta = TrackingSnapshot.eta(points)
+        Store.updateItem(act, item.mailNo) { cur ->
+            if (cur.source != "pdd") cur else cur.copy(
+                latestText = latest.context.take(220).ifBlank { cur.latestText },
+                latestTime = latest.formattedTime.ifBlank { latest.time }.ifBlank { cur.latestTime },
+                carrierName = cur.carrierName.ifBlank { carrier },
+                eta = cur.eta.ifBlank { eta },
+                pickupCode = cur.pickupCode.ifBlank { code ?: cur.pickupCode }
+            )
         }
-        Store.saveItems(act, items)
     }
 
     /** 已有缓存 → 回填卡片（处理历史数据：卡片轨迹外显此前未生效） */
@@ -114,17 +94,25 @@ object PddTraceFetcher {
         }
     }
 
-    private suspend fun run(act: Activity, orderId: String, pddCookies: String, silent: Boolean): TraceResult? =
-        withContext(Dispatchers.Main) {
-            suspendCancellableCoroutine { cont ->
-                start(act, orderId, pddCookies, silent) { r ->
-                    if (cont.isActive) cont.resume(r)
-                }
+    private suspend fun run(
+        act: Activity, item: ExpressItem, pddCookies: String, goodsOnly: Boolean = false
+    ): TraceResult? = withContext(Dispatchers.Main) {
+        if (act.isFinishing || act.isDestroyed || orderIdOf(item).isBlank()) return@withContext null
+        val result = suspendCancellableCoroutine<TraceResult?> { cont ->
+            val cancel = start(act, orderIdOf(item), item.mailNo, pddCookies, goodsOnly) { r ->
+                if (cont.isActive) cont.resume(r)
             }
+            cont.invokeOnCancellation { handler.post { cancel() } }
         }
+        if (!goodsOnly) result?.goods?.let { Store.mergeGoods(act, mapOf(item.mailNo to it)) }
+        result
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun start(act: Activity, orderId: String, pddCookies: String, silent: Boolean = false, onDone: (TraceResult?) -> Unit) {
+    private fun start(
+        act: Activity, orderId: String, mailNo: String, pddCookies: String,
+        goodsOnly: Boolean, onDone: (TraceResult?) -> Unit
+    ): () -> Unit {
         val captures = ArrayList<Pair<String, String>>()
         var finished = false
         var collectStarted = false
@@ -149,13 +137,9 @@ object PddTraceFetcher {
         fun finish(result: TraceResult?) {
             if (finished) return
             finished = true
-            handler.postDelayed({
-                PddWeb.persistSession(act, w, pddCookies)
-                PddCapture.detach(w)
-                val r = result ?: convert(captures)
-                Log.i(TAG, "finish points=${r.points.size} goods=${r.goods?.name?.take(20)}")
-                onDone(r)
-            }, 200)
+            if (result != null) PddWeb.persistSession(act, w, pddCookies)
+            PddCapture.detach(w)
+            onDone(result)
         }
 
         w.webViewClient = object : WebViewClient() {
@@ -173,7 +157,9 @@ object PddTraceFetcher {
                 if (url.contains("order") || url.contains("logistic")) {
                     if (collectStarted) return
                     collectStarted = true
-                    handler.postDelayed({ collect(w, captures, pageHolder, ::finish) }, 2500)
+                    handler.postDelayed({
+                        collect(w, captures, pageHolder, orderId, mailNo, goodsOnly, { finished }, ::finish)
+                    }, 2500)
                 }
             }
 
@@ -187,30 +173,35 @@ object PddTraceFetcher {
             }
         }
         WebViewCompat.addDocumentStartJavaScript(w, PddCapture.HOOK_JS, PddCapture.COOKIE_HOSTS.toSet())
-        PddCapture.setCookiesFor(pddCookies, cm) { if (!finished) w.loadUrl(TRACE_PAGE + orderId) }
+        PddCapture.setCookiesFor(pddCookies, cm) { if (!finished) w.loadUrl(TRACE_PAGE + android.net.Uri.encode(orderId)) }
         handler.postDelayed({
             if (!finished) {
                 Log.w(TAG, "timeout, finalize with ${captures.size} captures")
-                finish(null)
+                finish(convert(captures, orderId, mailNo))
             }
-        }, 45_000)
+        }, if (goodsOnly) 14_000 else 45_000)
+        return { finish(null) }
     }
 
     private fun collect(
         w: WebView,
         captures: ArrayList<Pair<String, String>>,
         pageHolder: Array<String>,
+        orderId: String,
+        mailNo: String,
+        goodsOnly: Boolean,
+        finished: () -> Boolean,
         finish: (TraceResult?) -> Unit
     ) {
         var rounds = 0
         var lastCount = -1
-        var clicked = false
         val runnable = object : Runnable {
             override fun run() {
+                if (finished()) return
                 rounds++
                 // 点击「查看物流」进入物流页（物流是 DOM 渲染；一旦离开订单页就不再点击，避免钻进客服/聊天页）
                 val cur = pageHolder[0]
-                if (rounds >= 1 && (cur.contains("order.html") || cur.contains("orders.html") || cur.isBlank())) {
+                if (!goodsOnly && (cur.contains("order.html") || cur.contains("orders.html") || cur.isBlank())) {
                     w.evaluateJavascript(
                         """(function(){
                           try {
@@ -231,27 +222,24 @@ object PddTraceFetcher {
                         null
                     )
                 }
-                // 每轮读一次 DOM 文本（物流轨迹线）与 JSON 捕获（商品等）
-                w.evaluateJavascript(
-                    "(function(){return document.body ? document.body.innerText.slice(0,30000) : 'no-body';})()"
-                ) { v ->
-                    val domPoints = parseDomPoints(v)
-                    Log.i(TAG, "round=$rounds domPoints=${domPoints.size}")
-                    if (domPoints.isNotEmpty()) {
-                        val r = TraceResult(domPoints, null)
-                        val stable = domPoints.size == lastCount
-                        lastCount = domPoints.size
-                        if ((stable && rounds >= 2) || rounds > 10) finish(r) else handler.postDelayed(this, 2000)
-                        return@evaluateJavascript
+                PddCapture.readCaptures(w) { batch ->
+                    if (finished()) return@readCaptures
+                    captures.addAll(batch.filter { (url, body) -> PddCapture.looksRelevant(url, body) && (url to body) !in captures })
+                    val captured = convert(captures, orderId, mailNo)
+                    if (goodsOnly) {
+                        if (captured.goods != null || rounds >= 5) finish(captured) else handler.postDelayed(this, 2000)
+                        return@readCaptures
                     }
-                    val r = runCatching { convert(captures) }.getOrNull() ?: TraceResult(emptyList(), null)
-                    Log.i(TAG, "round=$rounds jsonPoints=${r.points.size} captures=${captures.size}")
-                    val stable = r.points.size == lastCount
-                    lastCount = r.points.size
-                    if ((r.points.isNotEmpty() && stable && rounds >= 2) || rounds > 10) {
-                        finish(r)
-                    } else {
-                        handler.postDelayed(this, 2000)
+                    w.evaluateJavascript("(document.body ? document.body.innerText.slice(0,30000) : '')") { value ->
+                        if (finished()) return@evaluateJavascript
+                        val points = parseDomPoints(value)
+                        val stable = points.size == lastCount
+                        lastCount = points.size
+                        if ((points.isNotEmpty() && stable && rounds >= 2) || rounds > 10) {
+                            finish(TraceResult(points, captured.goods))
+                        } else {
+                            handler.postDelayed(this, 2000)
+                        }
                     }
                 }
             }
@@ -342,58 +330,18 @@ object PddTraceFetcher {
 
     /* ─────────────── 容错解析 ─────────────── */
 
-    private fun convert(captures: List<Pair<String, String>>): TraceResult {
-        val pointsMap = LinkedHashMap<String, DetailPoint>()
-        var goods: JdGoods? = null
+    private fun convert(captures: List<Pair<String, String>>, orderId: String, mailNo: String): TraceResult {
         for ((url, body) in captures) {
-            if (!PddCapture.looksRelevant(url, body)) continue
             val root = runCatching { JSONObject(body) }.getOrNull() ?: continue
-            collectPoints(root, pointsMap)
-            // 商品只从列表接口取（详情页 order_detail_group.goods_list 是推荐流，不要误采）
-            if (goods == null && url.contains("order_list_v4")) goods = extractGoods(root)
-        }
-        val points = pointsMap.values.toList()
-        if (points.isNotEmpty()) Log.i(TAG, "trace points=${points.size} first=${points.first().context.take(24)}")
-        return TraceResult(points, goods)
-    }
-
-    private fun collectPoints(node: Any?, out: MutableMap<String, DetailPoint>) {
-        when (node) {
-            is JSONObject -> {
-                // 轨迹点对象：同时有时间与描述
-                val time = PddCapture.firstString(node, TIME_KEYS)
-                val desc = PddCapture.firstString(node, DESC_KEYS)
-                if (time.isNotBlank() && desc.isNotBlank() && desc != time) {
-                    val key = "$time|$desc"
-                    if (!out.containsKey(key)) {
-                        out[key] = DetailPoint(context = desc, time = time, formattedTime = time)
-                    }
-                    return
-                }
-                for (k in node.keys()) {
-                    val v = node.opt(k)
-                    if (v is JSONObject || v is JSONArray) collectPoints(v, out)
-                }
+            val goods = when {
+                url.contains("order_list_v4") || url.contains("/aristotle/order_list") ->
+                    PddListFetcher.goodsForOrder(root, orderId, mailNo)
+                url.contains("order_detail") ->
+                    PddListFetcher.goodsForOrderDetail(root, orderId, mailNo)
+                else -> null
             }
-            is JSONArray -> {
-                for (i in 0 until node.length()) {
-                    val v = node.opt(i)
-                    if (v is JSONObject || v is JSONArray) collectPoints(v, out)
-                }
-            }
+            if (goods != null) return TraceResult(emptyList(), goods)
         }
-    }
-
-    private fun extractGoods(obj: JSONObject): JdGoods? {
-        val name = PddCapture.firstStringDeep(obj, GOODS_NAME_KEYS, 6)
-        if (name.isBlank()) return null
-        var pic = PddCapture.firstStringDeep(obj, GOODS_PIC_KEYS, 6)
-        if (pic.startsWith("//")) pic = "https:$pic"
-        val count = PddCapture.firstStringDeep(obj, GOODS_NUM_KEYS, 6)
-        return JdGoods(
-            name = name.take(200),
-            imageUrl = pic,
-            count = if (count.isNotBlank()) "x$count" else ""
-        )
+        return TraceResult(emptyList(), null)
     }
 }

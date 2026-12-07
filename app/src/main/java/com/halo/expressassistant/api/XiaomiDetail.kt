@@ -5,6 +5,7 @@ import com.halo.expressassistant.data.DetailPoint
 import com.halo.expressassistant.data.ExpressDetail
 import com.halo.expressassistant.data.ExpressItem
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.TrackingSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -71,7 +72,8 @@ object XiaomiDetail {
                 else -> 0
             },
             isReceived = isReceived,
-            data = points
+            data = points,
+            eta = TrackingSnapshot.eta(points)
         )
     }
 

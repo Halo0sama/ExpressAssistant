@@ -78,7 +78,7 @@
 
 - 默认 base：`https://api.deepseek.com`，模型：`deepseek-v4-flash`；设置 → 云雀 可改
 - `AiClient.ask`：OpenAI 兼容 `/chat/completions`，temperature 0.3，支持 tools 循环
-- 进度/ETA：`computeProgress` 输出 `{"progress": 0-100, "eta": "M月d日送达 或 空"}`；运输中返回 0 判无效
+- 进度/ETA：`computeProgress` 要求 `{"progress": 0-100, "eta": "yyyy-MM-dd HH:00 或 空"}`，使用北京时间和收件地址；运输中返回 0 判无效。统一校验、选择和缓存规则见 [ETA_PREDICTION.md](ETA_PREDICTION.md)。
 - **商品短名**：`GoodsPresentation.batchShorten` 批量（每批 8 个）让 AI 把长名改写成"厂商/品牌+型号+产品名"≤12 字（提示词明确保留型号如 MM3A），无 key 时规则兜底（去【】（）括号、截 12 字）
 - 日报：`DailyReporter` 只把在途件交给 AI
 

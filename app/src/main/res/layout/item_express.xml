@@ -29,15 +29,12 @@
                 android:layout_height="wrap_content"
                 android:visibility="gone" />
 
-            <ImageView
+            <com.halo.expressassistant.ui.ParcelThumbnail
                 android:id="@+id/icon"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
+                android:layout_width="@dimen/parcel_thumbnail_size"
+                android:layout_height="@dimen/parcel_thumbnail_size"
                 android:layout_marginEnd="12dp"
-                android:background="@drawable/bg_status_chip"
-                android:contentDescription="快递公司图标"
-                android:scaleType="centerInside"
-                android:padding="6dp" />
+                android:importantForAccessibility="no" />
 
             <LinearLayout
                 android:layout_width="0dp"
@@ -50,7 +47,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
-                    android:maxLines="1"
+                    android:maxLines="2"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
                     android:textColor="?attr/colorOnSurface"
                     android:textStyle="bold" />
@@ -60,6 +57,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
+                    android:maxLines="1"
+                    android:ellipsize="middle"
                     android:textAppearance="?attr/textAppearanceBodySmall"
                     android:textColor="?attr/colorOnSurfaceVariant" />
             </LinearLayout>
@@ -80,6 +79,10 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_eta_chip"
+                android:gravity="center"
+                android:maxLines="2"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="4dp"
                 android:textAppearance="?attr/textAppearanceLabelMedium"
                 android:textColor="?attr/colorOnTertiaryContainer"
                 android:textStyle="bold"

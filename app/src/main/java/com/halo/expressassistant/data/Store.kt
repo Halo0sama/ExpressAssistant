@@ -96,11 +96,37 @@ object Store {
         }
     }
 
+    @Synchronized
     fun saveItems(context: Context, items: List<ExpressItem>) {
+        val encoded = json.encodeToString(items)
+        val changed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LIST, "") != encoded
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
-            putString(KEY_LIST, json.encodeToString(items))
+            putString(KEY_LIST, encoded)
         }
         com.halo.expressassistant.widget.ExpressWidgetProvider.updateAll(context)
+        if (changed) com.halo.skylark.sdk.HubClient.event("delivery.updated", "items:${System.currentTimeMillis()}",
+            org.json.JSONObject().put("summary", "快递列表已更新，共 ${items.size} 件"))
+    }
+
+    @Synchronized
+    fun updateItems(context: Context, transform: (List<ExpressItem>) -> List<ExpressItem>) {
+        val current = items(context)
+        val updated = transform(current)
+        if (current != updated) saveItems(context, updated)
+    }
+
+    /** Read and update under the same lock, so a late AI response cannot replace a newer list. */
+    @Synchronized
+    fun updateItem(context: Context, mailNo: String, transform: (ExpressItem) -> ExpressItem): ExpressItem? {
+        val items = items(context).toMutableList()
+        val index = items.indexOfFirst { it.mailNo == mailNo }
+        if (index < 0) return null
+        val updated = transform(items[index])
+        if (updated != items[index]) {
+            items[index] = updated
+            saveItems(context, items)
+        }
+        return updated
     }
 
     fun seed(): List<ExpressItem> = emptyList()
@@ -108,7 +134,7 @@ object Store {
     /** 当前生效的三件套 = 激活配置 */
     fun aiBase(context: Context): String = activeProfile(context).base.ifBlank { "https://api.deepseek.com" }
 
-    fun aiKey(context: Context): String = activeProfile(context).key
+    fun aiKey(context: Context): String = activeProfile(context).key.ifBlank { if(com.halo.skylark.sdk.HubClient.followsHub()) "skylark-proxy" else "" }
 
     fun aiModel(context: Context): String = activeProfile(context).model.ifBlank { "deepseek-v4-flash" }
 
@@ -454,22 +480,46 @@ object Store {
         return try { json.decodeFromString<List<BoundAccount>>(raw) } catch (e: Throwable) { emptyList() }
     }
 
+    @Synchronized
     fun saveAccounts(context: Context, channel: String, list: List<BoundAccount>) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
             putString(accountKey(channel), json.encodeToString(list))
         }
     }
 
+    @Synchronized
     fun addAccount(context: Context, channel: String, account: BoundAccount) {
         saveAccounts(context, channel, accounts(context, channel).filterNot { it.id == account.id } + account)
     }
 
+    @Synchronized
     fun removeAccount(context: Context, channel: String, id: String) {
         saveAccounts(context, channel, accounts(context, channel).filterNot { it.id == id })
     }
 
+    @Synchronized
     fun updateAccount(context: Context, channel: String, account: BoundAccount) {
         saveAccounts(context, channel, accounts(context, channel).map { if (it.id == account.id) account else it })
+    }
+
+    @Synchronized
+    fun recordAccountSession(
+        context: Context,
+        channel: String,
+        expected: BoundAccount,
+        expired: Boolean,
+        freshCookies: String? = null
+    ) {
+        val current = accountById(context, channel, expected.id) ?: return
+        if (current.payload != expected.payload) return
+        val updated = current.copy(
+            sessionExpired = expired,
+            payload = freshCookies?.let {
+                val fields = runCatching { json.decodeFromString<Map<String, String>>(current.payload) }.getOrDefault(emptyMap())
+                json.encodeToString(fields + ("cookie" to it))
+            } ?: current.payload
+        )
+        if (current != updated) updateAccount(context, channel, updated)
     }
 
     fun firstEnabledAccount(context: Context, channel: String): BoundAccount? =
@@ -595,6 +645,7 @@ object Store {
 
     fun xiaomiPhones(context: Context): List<String> = xiaomiCred(context).phones
 
+    @Synchronized
     fun addXiaomiAccount(context: Context, cred: XiaomiCred) {
         // 同账号（userId 相同）重新登录 = 更新凭证，不新增重复账号
         val existing = if (cred.accountId.isNotBlank()) {
@@ -605,7 +656,7 @@ object Store {
         if (existing != null) {
             updateAccount(
                 context, CH_XIAOMI,
-                existing.copy(payload = xiaomiPayload(cred))
+                existing.copy(payload = xiaomiPayload(cred.copy(phones = cred.phones.ifEmpty { parseXiaomiCred(existing.payload).phones })), sessionExpired = false)
             )
         } else {
             addAccount(
@@ -651,12 +702,16 @@ object Store {
     fun jdCookies(context: Context): String =
         firstEnabledAccount(context, CH_JD)?.let { cookieOf(it.payload) } ?: ""
 
+    @Synchronized
     fun addJdAccount(context: Context, cookies: String) {
         // 去重：同账号（标签=pt_key/尾号）已存在 → 更新凭证而非重复新增（防“自动登录重复绑定”）
         val label = "京东账号 · ${jdLabelOf(cookies)}"
-        val exists = accounts(context, CH_JD).firstOrNull { it.label == label }
+        val pin = PddSession.cookies(cookies)["pt_pin"]
+        val exists = accounts(context, CH_JD).firstOrNull {
+            !pin.isNullOrBlank() && PddSession.cookies(cookieOf(it.payload))["pt_pin"] == pin
+        }
         if (exists != null) {
-            updateAccount(context, CH_JD, exists.copy(payload = cookiePayload(cookies), enabled = true))
+            updateAccount(context, CH_JD, exists.copy(payload = cookiePayload(cookies), enabled = true, sessionExpired = false))
             return
         }
         addAccount(
@@ -688,12 +743,18 @@ object Store {
     fun tbCookies(context: Context): String =
         firstEnabledAccount(context, CH_TAOBAO)?.let { cookieOf(it.payload) } ?: ""
 
+    @Synchronized
     fun addTbAccount(context: Context, cookies: String) {
         // 去重：同账号（unb/cookie1 尾号）已存在 → 更新凭证而非重复新增
         val label = "淘宝账号 · ${tbLabelOf(cookies)}"
-        val exists = accounts(context, CH_TAOBAO).firstOrNull { it.label == label }
+        val identity = PddSession.cookies(cookies).let { it["unb"] ?: it["cookie1"] }
+        val exists = accounts(context, CH_TAOBAO).firstOrNull {
+            !identity.isNullOrBlank() && PddSession.cookies(cookieOf(it.payload)).let { saved ->
+                (saved["unb"] ?: saved["cookie1"]) == identity
+            }
+        }
         if (exists != null) {
-            updateAccount(context, CH_TAOBAO, exists.copy(payload = cookiePayload(cookies), enabled = true))
+            updateAccount(context, CH_TAOBAO, exists.copy(payload = cookiePayload(cookies), enabled = true, sessionExpired = false))
             return
         }
         addAccount(
@@ -724,6 +785,7 @@ object Store {
     fun pddCookies(context: Context): String =
         firstEnabledAccount(context, CH_PDD)?.let { cookieOf(it.payload) } ?: ""
 
+    @Synchronized
     fun addPddAccount(context: Context, cookies: String, webProfile: String = "") {
         val uid = PddSession.userId(cookies)
         require(PddSession.hasCredentials(cookies)) { "Missing PDD credentials" }
@@ -733,7 +795,7 @@ object Store {
             PddSession.userId(cookieOf(it.payload)) == uid
         }
         if (exists != null) {
-            updateAccount(context, CH_PDD, exists.copy(payload = payload, enabled = true))
+            updateAccount(context, CH_PDD, exists.copy(payload = payload, enabled = true, sessionExpired = false))
         } else {
             addAccount(context, CH_PDD, BoundAccount(
                 id = java.util.UUID.randomUUID().toString(),
@@ -776,6 +838,33 @@ object Store {
     fun saveJdGoods(context: Context, goods: Map<String, JdGoods>) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
             putString(KEY_JD_GOODS, json.encodeToString(goods))
+        }
+    }
+
+    @Synchronized
+    fun mergeGoods(context: Context, incoming: Map<String, JdGoods>) {
+        if (incoming.isEmpty()) return
+        val current = jdGoods(context)
+        val updated = current.toMutableMap()
+        for ((mailNo, goods) in incoming) {
+            val old = updated[mailNo] ?: JdGoods()
+            val name = goods.name.ifBlank { old.name }
+            updated[mailNo] = JdGoods(
+                name = name,
+                imageUrl = goods.imageUrl.ifBlank { old.imageUrl },
+                count = goods.count.ifBlank { old.count },
+                shortName = goods.shortName.ifBlank { old.shortName.takeIf { name == old.name }.orEmpty() }
+            )
+        }
+        if (current != updated) saveJdGoods(context, updated)
+    }
+
+    @Synchronized
+    fun saveGoodsShortName(context: Context, mailNo: String, name: String, shortName: String) {
+        val current = jdGoods(context)
+        val goods = current[mailNo] ?: JdGoods(name = name)
+        if (goods.name == name && shortName.isNotBlank() && goods.shortName != shortName) {
+            saveJdGoods(context, current + (mailNo to goods.copy(shortName = shortName)))
         }
     }
 
@@ -987,7 +1076,7 @@ object Store {
             putString(KEY_ACTIVE_ADDRESS_ID, id)
         }
         // 地址切换后让 AI 进度失效重算
-        val items = items(context).map { it.copy(aiProgress = -1, aiEta = "", aiProgressAt = "") }
+        val items = items(context).map { it.copy(aiProgress = -1, aiEta = "", aiProgressAt = "", aiPredictionKey = "", aiPredictionAt = 0L) }
         saveItems(context, items)
     }
 

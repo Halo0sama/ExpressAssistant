@@ -1,12 +1,16 @@
 package com.halo.expressassistant
 
+import com.halo.expressassistant.data.arrivalText
 import android.content.Context
 import android.util.Log
 import com.halo.expressassistant.ai.AiClient
-import com.halo.expressassistant.api.XiaomiDetail
-import com.halo.expressassistant.api.XiaomiSync
 import com.halo.expressassistant.api.XiaomiApi
 import com.halo.expressassistant.data.Store
+import com.halo.expressassistant.data.displayProgress
+import com.halo.expressassistant.data.isAwaitingPickup
+import com.halo.expressassistant.data.isInTransit
+import com.halo.expressassistant.data.sectionKeyOf
+import com.halo.expressassistant.ui.SyncEngine
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -84,17 +88,26 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
 
     private fun listJson(): JSONArray {
         val arr = JSONArray()
+        val goodsMap = Store.jdGoods(app)
         for (item in Store.items(app)) {
+            val goods = goodsMap[item.mailNo]
             arr.put(
                 JSONObject()
                     .put("mailNo", item.mailNo)
                     .put("companyCode", item.companyCode)
                     .put("companyName", item.companyName)
+                    .put("goodsName", goods?.shortName?.ifBlank { goods.name }.orEmpty())
+                    .put("carrierName", item.carrierName)
+                    .put("source", item.source)
+                    .put("section", sectionKeyOf(item))
                     .put("latestText", item.latestText)
                     .put("latestTime", item.latestTime)
                     .put("state", item.state)
+                    .put("stateNum", item.stateNum)
                     .put("stateName", item.stateName.ifBlank { item.stateLabel() })
-                    .put("eta", item.eta)
+                    .put("eta", item.arrivalText())
+                    .put("pickupCode", item.pickupCode)
+                    .put("aiProgress", displayProgress(item))
                     .put("tracked", item.tracked)
                     .put("provider", item.provider)
                     .put("phone", item.phone ?: "")
@@ -106,7 +119,7 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
     private fun detailJson(mailNo: String): Response {
         val item = Store.items(app).firstOrNull { it.mailNo == mailNo }
             ?: return error(Response.Status.NOT_FOUND, "mailNo not found: $mailNo")
-        val detail = runBlocking { XiaomiDetail.fetch(app, item) }
+        val detail = runBlocking { SyncEngine.fetchDetail(App.topActivity ?: app, item) }
         val points = JSONArray()
         for (p in detail.data) {
             points.put(JSONObject().put("time", p.time).put("formattedTime", p.formattedTime).put("context", p.context))
@@ -115,9 +128,12 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
             JSONObject()
                 .put("mailNo", detail.mailNo)
                 .put("companyName", detail.companyName)
+                .put("carrierName", item.carrierName)
+                .put("source", item.source)
                 .put("state", detail.state)
                 .put("isReceived", detail.isReceived)
-                .put("eta", item.eta)
+                .put("eta", item.arrivalText())
+                .put("pickupCode", item.pickupCode)
                 .put("points", points)
                 .toString()
         )
@@ -137,8 +153,12 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
     }
 
     private fun syncJson(): JSONObject {
-        val message = runBlocking { XiaomiSync.sync(app) }
-        return JSONObject().put("ok", true).put("message", message)
+        val report = runBlocking { SyncEngine.sync(App.topActivity ?: app) }
+        val summary = report.statuses.joinToString("；") { s ->
+            if (s.error != null) "${s.channel}: 失败(${s.error})" else "${s.channel}: ${s.count}件"
+        }
+        return JSONObject().put("ok", true).put("total", report.total)
+            .put("message", "同步完成，共 ${report.total} 件（$summary）")
     }
 
     private fun trackJson(body: String): JSONObject {
@@ -146,19 +166,11 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
         val mailNo = root.optString("mailNo")
         val tracked = root.optBoolean("tracked")
         if (tracked) Store.ensurePollingDefault(app)
-        val items = Store.items(app).map {
-            if (it.mailNo == mailNo) {
-                if (tracked) {
-                    it.copy(tracked = true, notifiedText = it.latestText, notifiedTime = it.latestTime)
-                } else {
-                    it.copy(tracked = false)
-                }
-            } else {
-                it
-            }
-        }
-        Store.saveItems(app, items)
-        return JSONObject().put("ok", true).put("mailNo", mailNo).put("tracked", tracked)
+        val updated = Store.updateItem(app, mailNo) {
+            if (tracked) it.copy(tracked = true, notifiedText = it.latestText, notifiedTime = it.latestTime)
+            else it.copy(tracked = false)
+        } ?: return JSONObject().put("ok", false).put("error", "mailNo not found: $mailNo")
+        return JSONObject().put("ok", true).put("mailNo", updated.mailNo).put("tracked", tracked)
     }
 
     private fun renameJson(body: String): JSONObject {
@@ -166,11 +178,9 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
         val mailNo = root.optString("mailNo")
         val name = root.optString("name").trim()
         if (name.isEmpty()) return JSONObject().put("ok", false).put("error", "name is empty")
-        val items = Store.items(app).map {
-            if (it.mailNo == mailNo) it.copy(companyName = name) else it
-        }
-        Store.saveItems(app, items)
-        return JSONObject().put("ok", true).put("mailNo", mailNo).put("name", name)
+        val updated = Store.updateItem(app, mailNo) { it.copy(companyName = name) }
+            ?: return JSONObject().put("ok", false).put("error", "mailNo not found: $mailNo")
+        return JSONObject().put("ok", true).put("mailNo", updated.mailNo).put("name", name)
     }
 
     private fun mcp(body: String): JSONObject {
@@ -227,7 +237,7 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
             ))
             .put(tool(
                 "sync",
-                "触发一次小米同步，刷新快递列表",
+                "触发一次全渠道同步，刷新快递列表",
                 JSONObject()
             ))
             .put(tool(
@@ -257,19 +267,22 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
         "package_detail" -> {
             val item = Store.items(app).firstOrNull { it.mailNo == args.optString("mailNo") }
                 ?: throw IllegalArgumentException("mailNo not found: ${args.optString("mailNo")}")
-            val detail = runBlocking { XiaomiDetail.fetch(app, item) }
+            val detail = runBlocking { SyncEngine.fetchDetail(App.topActivity ?: app, item) }
             JSONObject()
                 .put("mailNo", detail.mailNo)
                 .put("companyName", detail.companyName)
+                .put("carrierName", item.carrierName)
+                .put("source", item.source)
                 .put("state", detail.state)
                 .put("isReceived", detail.isReceived)
-                .put("eta", item.eta)
+                .put("eta", item.arrivalText())
+                .put("pickupCode", item.pickupCode)
                 .put("points", JSONArray().apply {
-                    for (p in detail.data) put(JSONObject().put("time", p.time).put("context", p.context))
+                    for (p in detail.data) put(JSONObject().put("time", p.formattedTime.ifBlank { p.time }).put("context", p.context))
                 })
                 .toString(2)
         }
-        "sync" -> runBlocking { XiaomiSync.sync(app) }
+        "sync" -> syncJson().optString("message")
         "track" -> {
             val r = trackJson(args.toString())
             if (!r.optBoolean("ok")) throw IllegalArgumentException(r.optString("error"))
@@ -285,14 +298,19 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
 
     private fun summarize(question: String, maxChars: Int): String {
         val items = Store.items(app)
+        val goodsMap = Store.jdGoods(app)
         val fallback = buildString {
-            val moving = items.count { it.state != 3 }
-            val delivering = items.count { it.state == 5 || it.stateName.contains("派送") }
-            append("当前共 ${items.size} 个快递，在途 $moving 个")
-            if (delivering > 0) append("（派送中 $delivering）")
+            val moving = items.filter { isInTransit(it) }
+            val delivering = moving.count { sectionKeyOf(it) == "delivering" }
+            append("当前共 ${items.size} 个快递，在途 ${moving.size} 个")
+            if (delivering > 0) append("（派送/待取 $delivering）")
             append("\n")
-            items.take(8).forEach {
-                append("- ${it.companyName} ${it.mailNo}：${it.stateLabel()}；${it.latestText}\n")
+            moving.ifEmpty { items }.take(8).forEach {
+                val g = goodsMap[it.mailNo]
+                val title = g?.shortName?.ifBlank { g.name }.orEmpty().ifBlank { it.companyName }
+                append("- $title ${it.mailNo}：${it.stateLabel()}")
+                if (it.pickupCode.isNotBlank()) append("｜取件码 ${it.pickupCode}")
+                append("；${it.latestText}\n")
             }
         }
         val text = if (Store.aiKey(app).isBlank()) fallback else {
@@ -312,9 +330,14 @@ class LocalApiServer(private val app: Context) : NanoHTTPD("127.0.0.1", ApiServe
             append("暂无快递")
             return@buildString
         }
+        val goodsMap = Store.jdGoods(app)
         items.forEach {
-            append("${it.companyName} ${it.mailNo}｜${it.stateLabel()}")
-            if (it.eta.isNotBlank()) append("｜预计 ${it.eta}")
+            val g = goodsMap[it.mailNo]
+            val title = g?.shortName?.ifBlank { g.name }.orEmpty().ifBlank { it.companyName }
+            append("$title ${it.mailNo}｜${it.stateLabel()}")
+            if (it.pickupCode.isNotBlank()) append("｜取件码 ${it.pickupCode}")
+            else if (isAwaitingPickup(it)) append("｜待取件")
+            else if (it.arrivalText().isNotBlank()) append("｜预计 ${it.arrivalText()}")
             if (it.tracked) append("｜跟踪中")
             append("\n")
         }

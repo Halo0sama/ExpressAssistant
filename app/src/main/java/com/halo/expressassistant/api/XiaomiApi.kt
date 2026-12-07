@@ -180,7 +180,8 @@ object XiaomiApi {
             .build()
         client.newCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
-            Log.i("ExpressApi", "resp=${resp.code} $text")
+            Log.i("ExpressApi", "resp=${resp.code}")
+            if (resp.code == 401) throw PlatformSessionExpired()
             if (!resp.isSuccessful) {
                 throw RuntimeException("HTTP ${resp.code}: $text | crypto=${MiuiCrypto.lastError}")
             }
